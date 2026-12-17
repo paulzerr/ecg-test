@@ -76,11 +76,12 @@ normal acquisition does not construct per-notification hex logs.
 A POSIX `.writer.lock` prevents explicit recovery/finalization from racing an
 active writer. The lock is released by process death and excluded from delivery.
 
-`assessment.json` comes from a new read of saved files. `manifest.json` hashes
-every packaged file. Delivery writes `NAME.zip.partial`, closes and syncs it,
-checks every archive entry, renames, syncs its directory and reads length/SHA256
-back before publishing `delivery.json`. A `.partial` is never completed output.
-Durability remains subject to filesystem/device guarantees.
+`completion.json` records final state/counts after accepted data drains and native
+files/progress are synced. Stop returns the session directory without full-file
+scans, hashing, ZIP construction or format conversion. `check` explicitly scans
+native files; recovery can save `assessment.json` for interrupted evidence.
+Legacy archive/manifest/receipt readers remain available; new capture does not
+produce these artifacts. Durability remains subject to filesystem/device guarantees.
 
 Known-input diagnostics record independent per-stream sample counts, batch counts
 and SHA256 over concatenated native bytes in `known-input.json`. Comparing them

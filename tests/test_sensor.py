@@ -145,7 +145,7 @@ class SensorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(recorder.state, "failed")
             self.assertIn("Polar stream cleanup failed", recorder.error)
             self.assertFalse(self.client.is_connected)
-            self.assertTrue(recorder.bundle.exists())
+            self.assertTrue(recorder.session.exists())
 
     async def test_cancellation_during_partial_start_stops_acknowledged_stream(self):
         self.client.withhold_acc_ack = True

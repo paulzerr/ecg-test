@@ -1,88 +1,80 @@
 # ECG at home — Python recorder
 
-A local SDK and CLI for native ECG and chest motion. One recorder owns a session,
-one bounded queue feeds one writer, and an independent checker reads the saved
-bytes. Sessions are named and bundled automatically, including failed recordings
-when storage permits. Detailed logging defaults off.
+A Linux SDK and CLI for native ECG and chest motion. One bounded measurement queue
+feeds one file writer. Normal recording includes frame validation, sample
+accounting, per-stream liveness and periodic native fsync/progress. Optional
+diagnostics uses a separate bounded log writer. Samples are never filtered,
+resampled or converted while recording.
 
-**Status:** synthetic recording and failure tests pass. A Movesense short physical
-capture passes native-file/delivery checks at requested 512 Hz ECG and 104 Hz
-acceleration. ECG delivery measured 512 Hz; acceleration measured about 99.9 Hz
-despite the 104 Hz request. Combined motion and Polar H10 remain unverified.
-No overnight acquisition is qualified.
-Polar supports uncompressed ECG/acceleration frames; compressed frames are an
-explicit error. Android remains the later stage specified in the blueprint.
+ECG512 is the Movesense target. Short physical tests support ECG alone, +ACC52/104,
++gyro104 and combined ACC+gyro52. Combined ACC+gyro104 produced ECG anchor gaps;
+separate subscriptions did not eliminate them. Requested rates are nominal:
+standalone ACC104 measured about 99.9 vectors/s, with profile-dependent timing.
+No overnight acquisition or physical H10 operation is qualified. Polar supports
+uncompressed ECG/acceleration frames; unsupported encodings fail explicitly.
 
 ## Run
 
-The SDK currently targets Linux, using POSIX session locks. Python 3.11+ and
-`bleak==3.1.0` are required for Bluetooth. Linux also needs a
-working user-accessible BlueZ/D-Bus session. No system configuration changes are
-made by this project. The installed entry point is optional:
+Python 3.11+, `bleak==3.1.0`, POSIX session locks and a working user-accessible
+BlueZ/D-Bus session are required. No system configuration changes are made.
 
 ```bash
 python -m pip install -e .
-python -m ecg_recorder --help
+python -m ecg_recorder scan
 python -m ecg_recorder record --synthetic --seconds 10 --output recordings
-python -m ecg_recorder diagnostics --output investigations
-python -m ecg_recorder check recordings/NAME.zip
+python -m ecg_recorder diagnostics --synthetic --seconds 10 --output diagnostics
 python -m unittest discover -s tests -v
 ```
 
-Diagnostics plans synthetic checks followed by a real sensor trial. To run only
-local checks while preserving a visible NOT TESTED physical stage:
+Physical commands operate the named sensor:
 
 ```bash
-python -m ecg_recorder diagnostics --output investigations \
-  --skip-physical "Sensor not available for this run"
-```
-
-`scan` reads advertisements. The following recording commands start sensor
-subscriptions; run them only when you intend to operate the named sensor:
-
-```bash
-python -m ecg_recorder scan
 python -m ecg_recorder record --family movesense --sensor SERIAL \
-  --ecg-rate 512 --motion-rate 52 --output recordings
+  --ecg-rate 512 --motion-rate 104 --motion-channels acc --output recordings
+python -m ecg_recorder diagnostics --family movesense --sensor SERIAL \
+  --ecg-rate 512 --motion-rate 104 --motion-channels acc --seconds 30
 python -m ecg_recorder record --family polar --sensor SERIAL \
   --ecg-rate 130 --motion-rate 25 --output recordings
 ```
 
-For a complete example that snapshots original sensor state, selects maximum
-advertised ECG rate and acceleration only at 104 Hz, see
-[examples/record_movesense.py](examples/record_movesense.py):
+`diagnostics` records through the same engine with raw command/notification and
+batch/lifecycle logs. It does not inject faults or run allocation profilers.
+Diagnostic queue overflow, disk limits and logging errors mark the optional
+evidence incomplete without rejecting native samples. Essential session/segment
+state is always persisted. `record --logs` also enables diagnostic logging.
+
+Fault injection is an explicit, separate qualification operation:
 
 ```bash
-source .venv/bin/activate
+python -m ecg_recorder qualify --output qualifications \
+  --skip-physical "Local fault tests only"
+```
+
+Omitting `--skip-physical` also attempts the visible physical qualification stage.
+The results are native session directories and a local `report.json`; there is
+no automatic ZIP or acquisition-time export.
+
+The complete [Movesense example](examples/record_movesense.py) snapshots original
+sensor state before subscriptions and selects maximum advertised ECG plus ACC104:
+
+```bash
 python -m examples.record_movesense --sensor 234130000644 --seconds 30
 ```
 
-The CLI also supports `--ecg-rate max --motion-rate 104 --motion-channels acc`.
-Requested rates are nominal; no resampling conceals a different observed rate.
-The physical report is in `recordings/movesense-physical-report.json`.
+Ctrl-C/SIGTERM requests Stop and waits for accepted data to drain and sync. The
+session path is returned; `completion.json` records its final state/counts.
+Full-file checks and hashes run only when explicitly requested. `--seconds` in
+the CLI includes connection time; the example times its duration from fresh,
+committed recording readiness. `--motion-rate off` disables motion; `max` is a
+stress setting. Defaults are nominal Movesense52 / Polar25. Unsupported settings
+fail visibly. No rate downgrade, device reset or timestamp correction is automatic.
 
-Ctrl-C or SIGTERM requests Stop and waits for drain/sync/finalization. `--seconds`
-sets a recording deadline including connection time. `--motion-rate off` disables
-motion. `--motion-rate max` requests the maximum common advertised motion rate;
-this is a stress setting, not a qualification. Unsupported settings fail visibly.
-Omitting `--motion-rate` selects nominal 52 Hz for Movesense or 25 Hz for Polar,
-including when the family is discovered from the selected sensor. Polar Stop
-requests explicit PMD stream termination before disconnect; failed termination
-is reported as a recording failure. No recorded sample bytes are changed.
-`--logs` pins detailed logs on for that session.
+Normal physical recording remembers output and verified serial/family/address in
+`.ecg-settings.json`; `--settings PATH` selects another local record. Explicit
+selection wins. Reconnects stay pinned to the same sensor/settings. Diagnostics,
+synthetic and replay recording do not update preferences.
 
-Normal physical recording remembers the output folder and verified sensor's
-serial/family/address in `.ecg-settings.json`; `--settings PATH` before the command
-chooses another local record. Explicit selection wins over that cache. Reconnects
-remain pinned to the same serial and settings. Synthetic/replay recordings and
-diagnostics never change those preferences.
-
-Exit codes: 0 means the command completed, 1 means recording/check failure,
-2 means diagnostics contain FAIL, NOT TESTED or INCOMPLETE. A successful command
-or bundle delivery alone does not establish uninterrupted acquisition; inspect
-the assessment.
-
-## SDK
+## SDK and state
 
 ```python
 import asyncio
@@ -96,34 +88,32 @@ async def main():
     try:
         await source.finished.wait()
     finally:
-        bundle = await recorder.stop()
-    print(bundle, recorder.accounting())
+        session = await recorder.stop()
+    print(session, recorder.accounting())
 
 asyncio.run(main())
 ```
 
-For physical recording use `ecg_recorder.sensor.BleSource`. Sources provide
-`streams`, `identity`, `label`, `provenance` and `async run(emit, ready)`. They
-verify identity/capabilities before awaiting `ready()`, then synchronously submit
-immutable `Batch` values through `emit`. A `ConnectionError` requests reconnect;
-protocol/configuration exceptions stop the session. `ReplaySource` reads native
-session chunks through the same callback path. No abstract base class is needed.
+`BleSource` provides the physical source. `Recorder.start()` returns the owner;
+`state` remains `starting` until every enabled stream has fresh, durably committed
+data from its current connection generation. Old committed samples cannot qualify
+a reconnect. Liveness also runs during startup. Accounting includes in-flight
+writes, per-stream durable boundaries/lag and separate diagnostic status.
 
-One `Recorder` instance owns exactly one session. Concurrent/repeated Start returns
-the same owner; Stop fences callbacks and cannot be undone by stale work. Use a
-new instance for another session. `wait()` observes terminal completion without
-issuing Stop. Queue exhaustion and storage failures are terminal, not radio
-retries. A blocked writer exceeding the default 30-second join deadline produces
-no completed bundle; it is never declared flushed.
+Session metadata identifies the host boot and process instance. Native records
+and essential events identify each connection segment and its end reason. A new
+process starts a new session; sensor boot identity is not inferred from host IDs
+or a backward timestamp. Repeated Start returns the same owner, Stop fences stale
+callbacks, and `wait()` observes terminal completion. Queue exhaustion/native
+storage faults are terminal. A blocked measurement writer is never declared
+flushed. Transient transport failures reconnect; invalid protocol/device state
+fails explicitly. Polar sends acknowledged PMD STOP commands before disconnect.
 
 ## Files, checks and recovery
 
-The output contains a retained `.session` directory and its automatically produced
-ZIP. Data rotate at 16 MiB. The directory includes native chunks, identity and
-settings, durable progress and Stop intent, essential events, accounting,
-assessment, completion hashes and a delivery receipt. Detailed logs are optional;
-essential evidence is always saved. Diagnostic investigations include isolated
-sessions, their logs/native data, known-input hashes and a combined report/ZIP.
+Native `.session` directories contain CRC-framed chunks, metadata, atomic durable
+progress, essential events, intent, accounting and completion. Data rotate at
+16 MiB. Logs are optional. Stop does not reread, hash or package the recording.
 
 ```bash
 python -m ecg_recorder check recordings/NAME.session
@@ -133,20 +123,17 @@ python -m ecg_recorder recover recordings/NAME.session --finalize
 python -m ecg_recorder record --replay recordings/NAME.session --output replays
 ```
 
-Recovery inspection is read-only. Explicit finalization saves the retained
-evidence and disarms the session. It never resumes acquisition or truncates,
-rewrites, copies or backs up damaged native chunks. The checker reports valid
-prefixes; corrupt originals remain in the bundle as evidence. Resume after a
-process restart is not implemented; start a new session after finalizing.
-Completed delivery retries are idempotent and verify the existing receipt.
-Finalization refuses a session whose writer still holds its process lock.
+Recovery inspection is read-only. Explicit finalization disarms interrupted
+capture and saves an assessment without altering native chunks or resuming.
+Completed sessions are left unchanged. Legacy ZIPs remain readable with `check`;
+no ZIP creation/export command is provided.
 
-Assessments separate **acquisition quality**, **native file integrity** and
-**delivery completion**. The ZIP checker also reports archive hash integrity.
-A valid delivered ZIP may contain a failed or incomplete recording. Physical
-acquisition quality remains UNKNOWN where radio/device loss is unobservable.
-Timestamp discontinuities preserve original timestamps and never invent a missing
-sample count. Checks retain at most 100 discontinuity examples, plus a total count.
+Assessments separate native integrity, acquisition continuity/uncertainty and
+recording completion. Physical upstream loss is not fully observable. Source
+anchors, gaps and uncertain time axes remain unchanged; missing sample counts are
+not invented. Exit 0 means the command completed, not that acquisition was
+loss-free. Recording/check failures exit 1; an incomplete qualification exits 2.
 
-See [FORMAT.md](FORMAT.md), [engineering decisions](docs/ENGINEERING.md),
-[validation status](docs/VALIDATION.md) and [the blueprint](RECORDING_BLUEPRINT.md).
+See [FORMAT.md](FORMAT.md), [engineering decisions](docs/ENGINEERING.md) and
+[validation status](docs/VALIDATION.md). Current recording requirements supersede
+older packaging/export suggestions in [the blueprint](RECORDING_BLUEPRINT.md).

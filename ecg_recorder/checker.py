@@ -125,6 +125,15 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
             reasons.append("Independent known input differs from retained output")
     if issues:
         acquisition = "FAIL"
+    completion = "INCOMPLETE"
+    if (path / "completion.json").exists():
+        try:
+            saved = json.loads((path / "completion.json").read_text())
+            completion = ("PASS" if not issues and saved["session_id"] == metadata["session_id"]
+                          and saved["counts"] == dict(counts) and saved["records"] == total
+                          and saved["state"] == "stopped" and not saved["error"] else "FAIL")
+        except (OSError, ValueError, KeyError, TypeError):
+            completion = "FAIL"
     delivery = "INCOMPLETE"
     if (path / "delivery.json").exists():
         try:
@@ -136,7 +145,8 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
         except (OSError, ValueError, KeyError):
             delivery = "FAIL"
     return {"file_integrity": "FAIL" if issues else "PASS", "acquisition_quality": acquisition,
-            "delivery_completion": delivery, "counts": dict(counts), "batches": dict(batches),
+            "recording_completion": completion, "delivery_completion": delivery,
+            "counts": dict(counts), "batches": dict(batches),
             "sha256": digests, "valid_prefixes": prefixes, "records": total,
             "issues": issues, "reasons": reasons, "discontinuities": discontinuities,
             "discontinuity_count": discontinuity_count,

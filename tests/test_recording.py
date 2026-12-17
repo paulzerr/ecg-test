@@ -7,13 +7,13 @@ import threading
 import time
 import unittest
 
-from ecg_recorder.checker import check_session, check_bundle
+from ecg_recorder.checker import check_session
 from ecg_recorder.diagnostics import (capture, exact, normal, overload, storage_failure,
                                        reconnect, stop_races, corrupt_and_clocks, clock_changes, process_death)
 from ecg_recorder.model import Batch, Stream
 from ecg_recorder.recorder import Recorder
 from ecg_recorder.replay import SyntheticSource
-from ecg_recorder.store import Store, deliver
+from ecg_recorder.store import Store
 from ecg_recorder.recovery import recover
 
 
@@ -34,8 +34,8 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         expected = source.expected()
         expected["counts"]["ecg"] += 16
         self.assertEqual(check_session(recorder.store.path, expected)["acquisition_quality"], "FAIL")
-        self.assertEqual(check_bundle(recorder.bundle)["file_integrity"], "PASS")
-        self.assertEqual(deliver(recorder.store.path), recorder.bundle)
+        self.assertEqual(check_session(recorder.session)["recording_completion"], "PASS")
+        self.assertFalse(list(self.output.glob("*.zip")))
 
     async def test_pause_then_exact_recovery(self):
         evidence = await normal(self.output, pause=.1)
@@ -156,7 +156,7 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             await recorder.stop()
             self.assertEqual(recorder.state, "failed")
             self.assertIn("not declared flushed", recorder.error)
-            self.assertIsNone(recorder.bundle)
+            self.assertIsNone(recorder.session)
             self.assertFalse(list(self.output.glob("*.zip")))
         finally:
             release.set()
@@ -175,16 +175,13 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorder.state, "failed")
         self.assertIn("identity", recorder.error)
 
-    async def test_delivery_retry_after_missing_receipt_uses_exact_existing_zip(self):
-        source = SyntheticSource(.1)
-        recorder = await capture(source, self.output)
+    async def test_completed_native_recovery_is_read_only(self):
+        recorder = await capture(SyntheticSource(.1), self.output)
         from ecg_recorder.store import file_hash
-        digest = file_hash(recorder.bundle)
-        (recorder.store.path / "delivery.json").unlink()
-        result = recover(recorder.store.path, finalize=True)
-        self.assertEqual(result["action"], "verified existing delivery")
-        self.assertEqual(file_hash(recorder.bundle), digest)
-        self.assertEqual(check_session(recorder.store.path)["delivery_completion"], "PASS")
+        before = {p.name: file_hash(p) for p in recorder.session.iterdir() if p.is_file()}
+        result = recover(recorder.session, finalize=True)
+        self.assertEqual(result["action"], "already completed; originals unchanged")
+        self.assertEqual(before, {p.name: file_hash(p) for p in recorder.session.iterdir() if p.is_file()})
 
     async def test_recovery_cannot_finalize_an_active_writer(self):
         source = SyntheticSource(.1)

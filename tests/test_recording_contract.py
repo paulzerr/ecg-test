@@ -202,3 +202,16 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(sink.status()['complete'])
         finally:
             sink.close()
+
+    async def test_stop_returns_native_files_without_packaging_or_scanning(self):
+        from ecg_recorder.replay import SyntheticSource
+        source = SyntheticSource(.1)
+        with patch('ecg_recorder.checker.check_session', side_effect=AssertionError('online scan')):
+            recorder = await Recorder(source, self.output).start()
+            await source.finished.wait()
+            session = await recorder.stop()
+        self.assertEqual(session, recorder.store.path)
+        self.assertTrue((session/'completion.json').exists())
+        self.assertFalse((session/'assessment.json').exists())
+        self.assertFalse((session/'manifest.json').exists())
+        self.assertFalse(list(self.output.glob('*.zip')))

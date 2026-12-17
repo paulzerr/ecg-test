@@ -12,7 +12,7 @@ import signal
 import time
 
 from ecg_recorder import Recorder
-from ecg_recorder.checker import check_bundle, check_session
+from ecg_recorder.checker import check_session
 from ecg_recorder.sensor import BleSource
 from ecg_recorder.store import atomic_json
 
@@ -34,7 +34,7 @@ async def record(sensor: str | None, seconds: float, output: Path) -> None:
     try:
         while not stopped.is_set() and not recorder.task.done():
             now = time.monotonic()
-            if started is None and all(recorder.accepted.get(key, 0) > 0 for key in ("ecg", "acc")):
+            if started is None and recorder.state == "recording":
                 started = now
                 print(f"Recording {source.identity['serial']}: ECG {source.streams['ecg'].rate} Hz, "
                       f"acceleration {source.streams['acc'].rate} Hz for {seconds:g} seconds", flush=True)
@@ -54,9 +54,8 @@ async def record(sensor: str | None, seconds: float, output: Path) -> None:
     if started is None:
         raise RuntimeError("Stopped before both streams produced samples")
     assessment = check_session(recorder.store.path)
-    print(json.dumps({"bundle": str(recorder.bundle), "evidence": str(evidence),
-                      "assessment": assessment, "accounting": recorder.accounting(),
-                      "archive": check_bundle(recorder.bundle)}, indent=2))
+    print(json.dumps({"session": str(recorder.session), "evidence": str(evidence),
+                      "assessment": assessment, "accounting": recorder.accounting()}, indent=2))
 
 
 def main() -> None:

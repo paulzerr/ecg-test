@@ -1,4 +1,4 @@
-"""One serialized append writer and atomic, read-back-verified local delivery."""
+"""One serialized native writer with atomic durable progress."""
 
 from collections import Counter
 from dataclasses import asdict
@@ -14,7 +14,6 @@ import struct
 import threading
 import time
 import uuid
-import zipfile
 import zlib
 
 from .model import Batch, Stream
@@ -211,7 +210,7 @@ class Store:
                 self.trace.close()
 
     def finalize(self, accounting: dict) -> Path:
-        from .checker import check_session
+        """Publish completion without rereading, hashing or packaging native data."""
         try:
             target = self.path.parent / getattr(self, "final_name", self.path.name)
             if target != self.path:
@@ -219,66 +218,10 @@ class Store:
                 self.path = target
                 sync_directory(target.parent)
             atomic_json(self.path / "accounting.json", accounting)
-            assessment = check_session(self.path)
-            atomic_json(self.path / "assessment.json", assessment)
-            return deliver(self.path)
+            atomic_json(self.path / "completion.json", {
+                "session_id": self.session_id, "state": accounting["state"],
+                "error": accounting["error"], "counts": dict(self.committed),
+                "records": self.sequence, "utc_ns": time.time_ns()})
+            return self.path
         finally:
             self.owner_lock.close()
-
-
-def deliver(path: Path) -> Path:
-    """Idempotent local delivery. Source session remains available after failure."""
-    target = path.with_suffix(".zip")
-    receipt = path / "delivery.json"
-    if target.exists() and receipt.exists():
-        saved = json.loads(receipt.read_text())
-        if target.stat().st_size == saved["length"] and file_hash(target) == saved["sha256"]:
-            return target
-        raise OSError("Existing delivery does not match its receipt")
-    if target.exists():
-        # A crash can happen after rename but before the delivery receipt. Verify
-        # that exact completed snapshot instead of rebuilding a different ZIP.
-        from .checker import check_bundle
-        if check_bundle(target)["archive_integrity"] != "PASS":
-            raise OSError("Unreceipted delivery failed archive verification")
-        with zipfile.ZipFile(target) as archive:
-            archived = json.loads(archive.read("manifest.json"))
-        if archived != json.loads((path / "manifest.json").read_text()):
-            raise OSError("Unreceipted delivery differs from retained manifest")
-        for name, spec in archived["files"].items():
-            if Path(name).name != name:
-                raise ValueError("Invalid session manifest path")
-            source = path / name
-            if source.stat().st_size != spec["length"] or file_hash(source) != spec["sha256"]:
-                raise OSError("Unreceipted delivery differs from retained files")
-        sync_directory(path.parent)
-        atomic_json(receipt, {"file": target.name, "length": target.stat().st_size,
-                              "sha256": file_hash(target)})
-        return target
-    files = sorted(p for p in path.iterdir() if p.is_file()
-                   and not p.name.endswith(".partial") and p.name not in {"manifest.json", "delivery.json", ".writer.lock"})
-    manifest = {p.name: {"length": p.stat().st_size, "sha256": file_hash(p)} for p in files}
-    atomic_json(path / "manifest.json", {"format": 1, "files": manifest, "complete": True})
-    partial = target.with_suffix(".zip.partial")
-    with zipfile.ZipFile(partial, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
-        for file in files + [path / "manifest.json"]:
-            archive.write(file, file.name)
-    with partial.open("rb") as file:
-        os.fsync(file.fileno())
-    from .checker import check_bundle
-    result = check_bundle(partial)
-    if result["archive_integrity"] != "PASS":
-        raise OSError(f"Bundle verification failed: {result}")
-    length, digest = partial.stat().st_size, file_hash(partial)
-    if target.exists():
-        # A previous process may have died between rename and receipt publication.
-        if target.stat().st_size != length or file_hash(target) != digest:
-            raise FileExistsError(target)
-        partial.unlink()
-    else:
-        os.replace(partial, target)
-        sync_directory(path.parent)
-    if target.stat().st_size != length or file_hash(target) != digest:
-        raise OSError("Destination readback failed")
-    atomic_json(receipt, {"file": target.name, "length": length, "sha256": digest})
-    return target

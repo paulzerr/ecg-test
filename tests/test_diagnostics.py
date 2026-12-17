@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from ecg_recorder import diagnostics
-from ecg_recorder.checker import check_bundle
+from ecg_recorder.checker import check_session
 from ecg_recorder.recorder import Recorder
 from ecg_recorder.replay import SyntheticSource
 
@@ -21,12 +21,13 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_investigation_preserves_both_stages(self):
         with patch.object(diagnostics, "normal", AsyncMock(side_effect=asyncio.CancelledError())):
-            bundle = await diagnostics.run_diagnostics(self.output, skip_reason="test")
-        report = json.loads((bundle.with_suffix("") / "report.json").read_text())
+            bundle = await diagnostics.run_qualification(self.output, skip_reason="test")
+        report = json.loads((bundle / "report.json").read_text())
         self.assertEqual(report["overall"], "INCOMPLETE")
         self.assertEqual(report["results"][-1]["name"], "real_sensor")
         self.assertEqual(report["results"][-1]["status"], "INCOMPLETE")
-        self.assertEqual(check_bundle(bundle)["archive_integrity"], "PASS")
+        self.assertTrue(bundle.is_dir())
+        self.assertFalse(list(self.output.glob("*.zip")))
 
     async def test_wire_and_remembered_scenarios(self):
         await diagnostics.combined_fragments(self.output / "wire")
@@ -44,15 +45,15 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
             for name in names:
                 stack.enter_context(patch.object(diagnostics, name, AsyncMock(return_value={})))
             stack.enter_context(patch("ecg_recorder.sensor.discover", AsyncMock(return_value=[])))
-            bundle = await diagnostics.run_diagnostics(self.output / "missing")
-            report = json.loads((bundle.with_suffix("") / "report.json").read_text())
+            bundle = await diagnostics.run_qualification(self.output / "missing")
+            report = json.loads((bundle / "report.json").read_text())
             self.assertEqual(report["results"][-1]["status"], "NOT TESTED")
         with ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(diagnostics, name, AsyncMock(return_value={})))
             stack.enter_context(patch("ecg_recorder.sensor.discover", AsyncMock(side_effect=OSError("D-Bus unavailable"))))
-            bundle = await diagnostics.run_diagnostics(self.output / "failed")
-            report = json.loads((bundle.with_suffix("") / "report.json").read_text())
+            bundle = await diagnostics.run_qualification(self.output / "failed")
+            report = json.loads((bundle / "report.json").read_text())
             self.assertEqual(report["results"][-1]["status"], "FAIL")
             self.assertEqual(report["overall"], "FAIL")
 
@@ -69,4 +70,4 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
         trace = recorder.accounting()["diagnostics"]
         self.assertIn("permission failure", trace["error"])
         self.assertFalse(trace["complete"])
-        self.assertEqual(check_bundle(recorder.bundle)["acquisition_quality"], "PASS")
+        self.assertEqual(check_session(recorder.session)["acquisition_quality"], "PASS")

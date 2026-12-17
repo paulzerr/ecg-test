@@ -6,7 +6,6 @@ from datetime import datetime
 import hashlib
 from importlib.metadata import version
 import json
-import os
 from pathlib import Path
 import platform
 import signal
@@ -16,14 +15,13 @@ import sys
 import time
 import tracemalloc
 import uuid
-import zipfile
 
-from .checker import check_session, check_bundle, records
+from .checker import check_session, records
 from .model import Batch
 from .recorder import Recorder
 from .recovery import recover
 from .replay import SyntheticSource
-from .store import Store, atomic_json, file_hash, sync_directory
+from .store import Store, atomic_json, file_hash
 
 
 async def capture(source, output: Path, **options) -> Recorder:
@@ -48,7 +46,7 @@ def exact(recorder: Recorder, source: SyntheticSource) -> dict:
     assert recorder.error is None, recorder.error
     assert result["file_integrity"] == "PASS", result
     assert result["acquisition_quality"] == "PASS", result
-    assert result["delivery_completion"] == "PASS", result
+    assert result["recording_completion"] == "PASS", result
     assert not any(recorder.rejected.values()), recorder.accounting()
     return {"assessment": result, "accounting": recorder.accounting(), "session": recorder.store.path.name}
 
@@ -310,16 +308,9 @@ def crash_child(output: Path, stage: str) -> None:
 
         def finalize(self, accounting):
             if stage == "finalization":
-                original_write = zipfile.ZipFile.write
-                def interrupted_write(archive, *args, **kwargs):
-                    result = original_write(archive, *args, **kwargs)
-                    archive.fp.flush()
-                    os.fsync(archive.fp.fileno())
-                    (output / "kill-ready").write_text(str(self.path))
-                    while True:
-                        time.sleep(1)
-                    return result
-                zipfile.ZipFile.write = interrupted_write
+                (output / "kill-ready").write_text(str(self.path))
+                while True:
+                    time.sleep(1)
             return super().finalize(accounting)
 
     async def run():
@@ -368,7 +359,7 @@ async def process_death(output: Path) -> dict:
     return results
 
 
-async def run_diagnostics(output: Path, *, physical_source=None, physical_seconds: float = 10,
+async def run_qualification(output: Path, *, physical_source=None, physical_seconds: float = 10,
                           skip_reason: str | None = None) -> Path:
     if physical_seconds <= 0:
         raise ValueError("Positive physical trial duration required")
@@ -471,20 +462,7 @@ async def run_diagnostics(output: Path, *, physical_source=None, physical_second
         if tracing_started:
             tracemalloc.stop()
         atomic_json(root / "report.json", report)
-        files = sorted(path for path in root.rglob("*") if path.is_file() and not path.name.endswith(".partial"))
-        manifest = {str(path.relative_to(root)): {"length": path.stat().st_size, "sha256": file_hash(path)} for path in files}
-        atomic_json(root / "manifest.json", {"format": 1, "complete": True, "files": manifest})
-        target = root.with_suffix(".zip")
-        partial = target.with_suffix(".zip.partial")
-        with zipfile.ZipFile(partial, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
-            for path in files + [root / "manifest.json"]:
-                archive.write(path, str(path.relative_to(root)))
-        with partial.open("rb") as file:
-            os.fsync(file.fileno())
-        assert check_bundle(partial)["archive_integrity"] == "PASS"
-        os.replace(partial, target)
-        sync_directory(output)
-    return target
+    return root
 
 
 if __name__ == "__main__":

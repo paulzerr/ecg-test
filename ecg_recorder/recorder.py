@@ -35,7 +35,7 @@ class Recorder:
         self.gaps: list[dict] = []
         self.task = None
         self.store = None
-        self.bundle = None
+        self.session = None
         self._events = None
         self._event_count = 0
         self._owner_started = False
@@ -283,7 +283,7 @@ class Recorder:
             self.state = "failed" if self.error else "stopped"
             try:
                 await asyncio.to_thread(self.store.intent, False, self.state, self.error)
-                self.bundle = await asyncio.to_thread(self.store.finalize, self.accounting())
+                self.session = await asyncio.to_thread(self.store.finalize, self.accounting())
             except Exception as error:
                 self.error = f"Finalization failure: {type(error).__name__}: {error}"
                 self.state = "failed"
@@ -302,12 +302,12 @@ class Recorder:
                     self.task.cancel()
         if self.task:
             await asyncio.shield(self.task)
-        return self.bundle
+        return self.session
 
     async def wait(self) -> Path | None:
         if self.task:
             await asyncio.shield(self.task)
-        return self.bundle
+        return self.session
 
     def accounting(self) -> dict:
         with self.lock:

@@ -7,7 +7,7 @@ from pathlib import Path
 import signal
 
 from .checker import check_bundle, check_session
-from .diagnostics import run_diagnostics
+from .diagnostics import run_qualification
 from .recorder import Recorder
 from .recovery import recover
 from .replay import ReplaySource, SyntheticSource
@@ -38,7 +38,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--settings", type=Path, default=Path(".ecg-settings.json"), help="Local settings record")
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("scan", help="Discover supported sensor advertisements")
-    for name in ("record", "diagnostics"):
+    for name in ("record", "diagnostics", "qualify"):
         command = commands.add_parser(name)
         command.add_argument("--output", type=Path)
         command.add_argument("--sensor", help="Exact serial, full advertised name or Bluetooth address")
@@ -48,8 +48,8 @@ def parser() -> argparse.ArgumentParser:
                              help="Motion Hz, max or off; default: Movesense 52, Polar 25")
         command.add_argument("--motion-channels", nargs="+", choices=("acc", "gyro", "magn"),
                              default=("acc", "gyro", "magn"))
-        command.add_argument("--seconds", type=float, default=10 if name == "diagnostics" else None)
-        if name == "record":
+        command.add_argument("--seconds", type=float, default=None if name == "record" else 10)
+        if name != "qualify":
             command.add_argument("--synthetic", action="store_true", help="Clearly labelled simulated recording")
             command.add_argument("--replay", type=Path, help="Replay a native .session folder")
             command.add_argument("--logs", action="store_true", help="Detailed logs; off by default")
@@ -60,7 +60,7 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--expected", type=Path, help="Independent input counts and native-byte hashes")
     command = commands.add_parser("recover")
     command.add_argument("path", type=Path)
-    command.add_argument("--finalize", action="store_true", help="Explicitly stop and bundle retained evidence")
+    command.add_argument("--finalize", action="store_true", help="Disarm interrupted capture; preserve native files")
     return root
 
 
@@ -80,14 +80,14 @@ async def execute(args) -> int:
     output = args.output or Path(settings.get("output", "recordings"))
     if args.seconds is not None and args.seconds <= 0:
         raise ValueError("Positive duration required")
-    if args.command == "diagnostics":
+    if args.command == "qualify":
         # Isolated diagnostics never update connection or output preferences.
         source = BleSource(args.sensor, sensor_family=args.family, ecg_rate=args.ecg_rate,
                            motion_rate=args.motion_rate, remember=False, motion_channels=tuple(args.motion_channels))
-        bundle = await run_diagnostics(output, physical_source=source, physical_seconds=args.seconds,
-                                       skip_reason=args.skip_physical)
-        print(bundle)
-        report_path = bundle.with_suffix("") / "report.json"
+        folder = await run_qualification(output, physical_source=source, physical_seconds=args.seconds,
+                                         skip_reason=args.skip_physical)
+        print(folder)
+        report_path = folder / "report.json"
         report = json.loads(report_path.read_text())
         print(json.dumps({entry["name"]: entry["status"] for entry in report["results"]}, indent=2))
         return 0 if report["overall"] == "PASS" else 2
@@ -100,10 +100,12 @@ async def execute(args) -> int:
         source = ReplaySource(args.replay)
     else:
         source = BleSource(args.sensor, sensor_family=args.family, ecg_rate=args.ecg_rate,
-                           motion_rate=args.motion_rate, settings_path=args.settings,
+                           motion_rate=args.motion_rate,
+                           settings_path=args.settings if args.command == "record" else None,
+                           remember=args.command == "record",
                            motion_channels=tuple(args.motion_channels))
-    recorder = await Recorder(source, output, logs=args.logs).start()
-    if not (args.synthetic or args.replay):
+    recorder = await Recorder(source, output, logs=args.command == "diagnostics" or args.logs).start()
+    if args.command == "record" and not (args.synthetic or args.replay):
         await asyncio.to_thread(save_settings, args.settings, output=str(output.resolve()))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -123,7 +125,10 @@ async def execute(args) -> int:
         await recorder.stop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
-    print(json.dumps({"state": recorder.state, "error": recorder.error, "bundle": str(recorder.bundle)}, indent=2))
+    print(json.dumps({"state": recorder.state, "error": recorder.error,
+                      "session": str(recorder.session) if recorder.session else None,
+                      "native_files": [str(p) for p in recorder.store.path.glob("native-*.bin")],
+                      "diagnostics": recorder.accounting()["diagnostics"]}, indent=2))
     return 1 if recorder.error else 0
 
 
