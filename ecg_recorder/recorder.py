@@ -30,6 +30,7 @@ class Recorder:
         self.error = None
         self.received, self.accepted, self.rejected = Counter(), Counter(), Counter()
         self.last_arrival: dict[str, float] = {}
+        self._last_receipt_ns: dict[str, int] = {}
         self.queued_bytes, self.high_water_batches, self.high_water_bytes = 0, 0, 0
         self.stale_batches = 0
         self.gaps: list[dict] = []
@@ -47,6 +48,9 @@ class Recorder:
         self._generation_started = 0.0
         self._segment_generation = None
         self._healthy_since = None
+        self._last_anchors = {}
+        self._timing_reported: set[str] = set()
+        self.timing_warnings: Counter = Counter()
 
     async def start(self) -> "Recorder":
         async with self._lifecycle_lock:
@@ -104,6 +108,21 @@ class Recorder:
             self.high_water_batches = max(self.high_water_batches, self._pending_batches)
             self.high_water_bytes = max(self.high_water_bytes, self.queued_bytes)
             self.last_arrival[batch.stream] = self.clock()
+            self._last_receipt_ns[batch.stream] = batch.monotonic_ns
+            previous = self._last_anchors.get(batch.stream)
+            if previous is not None:
+                old_anchor, old_count = previous
+                units = 1_000_000 if "uptime_ms" in batch.timestamp_provenance else 1
+                delta = (batch.device_timestamp - old_anchor) * units
+                count = batch.count if "batch_last_anchor" in batch.timestamp_provenance else old_count
+                expected = count * 1e9 / self.source.streams[batch.stream].rate
+                if delta <= 0 or abs(delta - expected) > max(2e6, expected * .2):
+                    self.timing_warnings[batch.stream] += 1
+                    if batch.stream not in self._timing_reported:
+                        self._timing_reported.add(batch.stream)
+                        self.event("timing_warning", stream=batch.stream, generation=generation,
+                                   device_timestamp=batch.device_timestamp, missing_samples=None)
+            self._last_anchors[batch.stream] = (batch.device_timestamp, batch.count)
             if batch.stream in self._first_streams:
                 self._first_streams.remove(batch.stream)
                 self.event("first_data", stream=batch.stream, generation=generation,
@@ -183,6 +202,8 @@ class Recorder:
             if not self.desired or generation != self.generation:
                 raise asyncio.CancelledError()
             self.last_arrival = {}
+            self._last_anchors = {}
+            self._timing_reported = set()
             self._generation_started = self.clock()
             self._first_streams = set(self.source.streams)
             self.active_generation = generation
@@ -195,6 +216,7 @@ class Recorder:
         self.event("connected", generation=generation, identity=identity)
 
     async def _attempt(self, generation: int) -> None:
+        self._healthy_since = None
         acquisition = asyncio.create_task(self.source.run(
             lambda batch: self.submit(batch, generation), lambda: self._ready(generation)))
         reason = "Source stream ended"
@@ -322,10 +344,16 @@ class Recorder:
                     "high_water_bytes": self.high_water_bytes,
                     "stale_batches_fenced": self.stale_batches,
                     "last_arrivals": dict(self.last_arrival),
-                    "last_commit_ns": self.store.last_commit_ns,
+                    "last_commit_ns": durable["last_commit_ns"],
                     "durable_boundaries": durable["stream_boundaries"],
-                    "durable_lag_seconds": {key: max(0, (time.monotonic_ns() - v["receipt_monotonic_ns"]) / 1e9)
+                    "timing_warnings": dict(self.timing_warnings),
+                    "uncommitted_samples": {key: count - durable["counts"].get(key, 0)
+                                            for key, count in self.accepted.items()},
+                    "durable_age_seconds": {key: max(0, (time.monotonic_ns() - v["receipt_monotonic_ns"]) / 1e9)
                                             for key, v in durable["stream_boundaries"].items()},
+                    "durable_lag_seconds": {key: max(0, (receipt - durable["stream_boundaries"][key]["receipt_monotonic_ns"]) / 1e9)
+                                            if key in durable["stream_boundaries"] else None
+                                            for key, receipt in self._last_receipt_ns.items()},
                     "max_commit_latency_ns": self.store.max_commit_latency_ns,
                     "gaps": list(self.gaps), "essential_events": self._event_count,
                     "diagnostics": self.store.trace.status() if self.store.trace else {"requested": False}}

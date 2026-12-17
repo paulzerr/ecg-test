@@ -70,9 +70,10 @@ class PmdLink:
 
     def notify(self, sender, raw: bytearray) -> None:
         try:
+            packet = bytes(raw)
             if self.trace:
-                self.trace.emit("notification", source="pmd", raw=bytes(raw))
-            self.emit(decode(bytes(raw), self.streams))
+                self.trace.emit("notification", source="pmd", raw=packet)
+            self.emit(decode(packet, self.streams))
         except Exception as error:
             if not self.failure.done():
                 self.failure.set_result(error)

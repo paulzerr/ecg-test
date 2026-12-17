@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from contextlib import nullcontext
 from .checker import check_session
-from .store import atomic_json, session_lock
+from .store import atomic_json, session_lock, process_context
 
 
 def recover(path: Path, *, finalize: bool = False) -> dict:
@@ -15,10 +15,13 @@ def recover(path: Path, *, finalize: bool = False) -> dict:
 def _recover(path: Path, *, finalize: bool) -> dict:
     intent = json.loads((path / "intent.json").read_text())
     assessment = check_session(path)
+    saved_host = json.loads((path / "metadata.json").read_text()).get("host")
+    current_host = process_context()
     result = {"prior_intent": intent, "assessment": assessment,
               "action": "inspection only", "resumed": False,
-              "saved_host": json.loads((path / "metadata.json").read_text()).get("host"),
-              "current_boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+              "saved_host": saved_host, "current_host": current_host,
+              "host_restart_observed": (any(saved_host[k] != current_host[k] for k in ("boot_id", "process_id"))
+                                        if saved_host else None),
               "loss_after_last_durable_boundary": "unknown"}
     if not finalize:
         return result

@@ -83,6 +83,14 @@ native files; recovery can save `assessment.json` for interrupted evidence.
 Legacy archive/manifest/receipt readers remain available; new capture does not
 produce these artifacts. Durability remains subject to filesystem/device guarantees.
 
+Normal recording counts adjacent-anchor anomalies without stopping capture and
+retains at most one essential warning per stream/connection segment. The offline
+checker additionally compares physical host/device elapsed clocks in ten-second
+windows. A disagreement over max(0.5 s, 2%) marks timing suspect; it does not prove
+sample loss or distinguish source clock error from growing delivery backlog.
+Nominal-rate mismatch alone is not this test: host/device clocks can agree at a
+non-nominal sampling pace. Clock comparisons never span connection generations.
+
 Known-input diagnostics record independent per-stream sample counts, batch counts
 and SHA256 over concatenated native bytes in `known-input.json`. Comparing them
 with the checker detects whole-batch omissions which CRCs cannot detect.

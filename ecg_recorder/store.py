@@ -24,6 +24,15 @@ _PROCESS_PID = os.getpid()
 _PROCESS_ID = str(uuid.uuid4())
 
 
+def process_context() -> dict:
+    global _PROCESS_PID, _PROCESS_ID
+    if os.getpid() != _PROCESS_PID:
+        _PROCESS_PID, _PROCESS_ID = os.getpid(), str(uuid.uuid4())
+    return {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "process_id": _PROCESS_ID, "pid": _PROCESS_PID,
+            "monotonic_ns": time.monotonic_ns(), "utc_ns": time.time_ns()}
+
+
 def sync_directory(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -68,12 +77,7 @@ class Store:
             raise ValueError("Unknown recording streams")
         output.mkdir(parents=True, exist_ok=True)
         self.session_id = str(uuid.uuid4())
-        global _PROCESS_PID, _PROCESS_ID
-        if os.getpid() != _PROCESS_PID:
-            _PROCESS_PID, _PROCESS_ID = os.getpid(), str(uuid.uuid4())
-        self.host = {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                     "process_id": _PROCESS_ID, "pid": _PROCESS_PID,
-                     "monotonic_ns": time.monotonic_ns(), "utc_ns": time.time_ns()}
+        self.host = process_context()
         self._snapshot_lock = threading.Lock()
         self._written: dict = {}
         self._durable: dict = {"counts": {}, "stream_boundaries": {}, "last_commit_ns": 0}

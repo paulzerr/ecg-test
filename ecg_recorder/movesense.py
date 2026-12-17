@@ -86,6 +86,7 @@ class GspLink:
         self.frames = GspFrames()
         self.responses: dict[int, asyncio.Future] = {}
         self.reference = 0
+        self.lock = asyncio.Lock()
         self.failure = asyncio.get_running_loop().create_future()
         self.capabilities = {}
         self.wire_fixture: list[dict] = []
@@ -113,36 +114,41 @@ class GspLink:
                 self.failure.set_result(error)
 
     async def command(self, code: int, path: str = "", reference: int | None = None) -> tuple[int, bytes]:
-        if reference is None:
-            self.reference += 1
-            reference = self.reference
-        if reference > 250:
-            raise ValueError("GSP reference budget exhausted")
-        future = asyncio.get_running_loop().create_future()
-        self.responses[reference] = future
-        try:
-            packet = bytes([code, reference]) + path.encode()
-            if self.trace:
-                self.trace.emit("command", source="gsp", raw=packet, resource=path)
-            await self.client.write_gatt_char(COMMAND, packet, response=True)
-            payload = await asyncio.wait_for(future, 5)
-        except asyncio.TimeoutError as error:
-            if self.trace:
-                self.trace.emit("command_timeout", source="gsp", code=code, resource=path,
-                                reference=reference, outcome="unknown")
-            raise RuntimeError(f"GSP command {code} {path}: reply timed out; device outcome unknown") from error
-        finally:
-            self.responses.pop(reference, None)
-        if code != 0:
-            if len(payload) < 2:
-                raise ValueError("Missing GSP status")
-            status = int.from_bytes(payload[:2], "little")
-            if status != 200:
-                raise GspStatusError(status, code, path)
-            payload = payload[2:]
-        if code == 4:
-            self.capabilities[path] = payload.hex()
-        return reference, payload
+        # Default Firmware has one pending GET-reference slot. Its /Info paths
+        # are HELLO assembly stages and do not clear that slot as ordinary GETs.
+        if code == 4 and path.strip("/") in {"Info", "Info/App"}:
+            raise ValueError("Unsafe GSP identity GET; use HELLO, which supplies app identity")
+        async with self.lock:
+            if reference is None:
+                self.reference += 1
+                reference = self.reference
+            if reference > 250:
+                raise ValueError("GSP reference budget exhausted")
+            future = asyncio.get_running_loop().create_future()
+            self.responses[reference] = future
+            try:
+                packet = bytes([code, reference]) + path.encode()
+                if self.trace:
+                    self.trace.emit("command", source="gsp", raw=packet, resource=path)
+                await self.client.write_gatt_char(COMMAND, packet, response=True)
+                payload = await asyncio.wait_for(future, 5)
+            except asyncio.TimeoutError as error:
+                if self.trace:
+                    self.trace.emit("command_timeout", source="gsp", code=code, resource=path,
+                                    reference=reference, outcome="unknown")
+                raise RuntimeError(f"GSP command {code} {path}: reply timed out; device outcome unknown") from error
+            finally:
+                self.responses.pop(reference, None)
+            if code != 0:
+                if len(payload) < 2:
+                    raise ValueError("Missing GSP status")
+                status = int.from_bytes(payload[:2], "little")
+                if status != 200:
+                    raise GspStatusError(status, code, path)
+                payload = payload[2:]
+            if code == 4:
+                self.capabilities[path] = payload.hex()
+            return reference, payload
 
 
 async def prepare(link: GspLink, ecg_rate: int | str, motion_rate: int | str | None,

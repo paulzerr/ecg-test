@@ -2,6 +2,8 @@ import asyncio
 import json
 from pathlib import Path
 import tempfile
+from contextlib import redirect_stdout
+import io
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +20,23 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    async def test_diagnostics_cli_is_capture_without_fault_suite_or_profiler(self):
+        from ecg_recorder.cli import execute, parser
+        settings = self.output / 'prefs.json'
+        args = parser().parse_args(['--settings', str(settings), 'diagnostics', '--synthetic',
+                                    '--seconds', '.02', '--output', str(self.output)])
+        with patch('ecg_recorder.cli.run_qualification', AsyncMock()) as qualify, \
+                patch('tracemalloc.start', side_effect=AssertionError('unexpected profiler')), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(await execute(args), 0)
+        qualify.assert_not_awaited()
+        session, = self.output.glob('*.session')
+        self.assertTrue((session/'debug.jsonl').exists())
+        self.assertTrue((session/'completion.json').exists())
+        self.assertFalse(settings.exists())
+        self.assertFalse(list(self.output.glob('*.zip')))
+        self.assertFalse(list(self.output.rglob('report.json')))
 
     async def test_cancelled_investigation_preserves_both_stages(self):
         with patch.object(diagnostics, "normal", AsyncMock(side_effect=asyncio.CancelledError())):

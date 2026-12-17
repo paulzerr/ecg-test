@@ -343,6 +343,8 @@ async def process_death(output: Path) -> dict:
             before = {p.name: file_hash(p) for p in path.glob("native-*.bin")}
             prior_intent = json.loads((path / "intent.json").read_text())
             report = await asyncio.to_thread(recover, path, finalize=True)
+            assert report["saved_host"]["pid"] == process.pid
+            assert report["host_restart_observed"] is True
             assert report["resumed"] is False
             assert before == {p.name: file_hash(p) for p in path.glob("native-*.bin")}
             assert not json.loads((path / "intent.json").read_text())["desired"]
@@ -432,6 +434,7 @@ async def run_qualification(output: Path, *, physical_source=None, physical_seco
                     elif time.monotonic() - began < physical_seconds:
                         physical.update(status="INCOMPLETE", reason="Trial stopped early")
                     elif (result["file_integrity"] != "PASS" or recorder.gaps
+                          or result["timing_consistency"] == "SUSPECT"
                           or result["discontinuities"]
                           or any(result["counts"].get(key, 0) < spec.rate * physical_seconds * .8
                                  for key, spec in physical_source.streams.items())):

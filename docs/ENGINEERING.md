@@ -72,3 +72,30 @@ PUT, sensor clock write or firmware update was performed.
 The user's instructions require explicit approval before external
 mutations, with an original-state snapshot. Implementation and synthetic tests
 do not grant permission to start a real sensor subscription in this session.
+
+## Current recording contract — 17 December 2026
+
+The recorder now waits for fresh durable boundaries from every enabled stream in
+the active generation. Metadata identifies Linux boot and process instance;
+headers/events identify segments. Old-generation commits cannot qualify a new
+connection. Native writer backlog includes the in-flight append.
+
+Normal capture performs bounded validation/accounting/liveness and native sync.
+Optional diagnostics has its own bounded log queue/writer and explicit incomplete
+status. Stop saves native completion without scanning, hashing, ZIP creation or
+format conversion. `diagnostics` selects this same engine with detailed tracing;
+`qualify` is the separately selected fault/physical qualification harness.
+
+GSP commands are serialized for the known Default Firmware control path. Direct
+`GET /Info` and `/Info/App` are rejected before transmission: in the inspected
+Default Firmware 1.0.1/core2.3.2 image these are HELLO assembly branches that skip
+ordinary pending-GET cleanup. HELLO provides app identity; its app version must
+not be reported as a verified core version or firmware hash. Unknown command
+outcomes are terminal, rather than blindly reconnecting/reissuing a timed-out GET.
+No automatic reset is implemented. Unsupported resources are not probed during
+normal recording startup.
+
+Adjacent-anchor warnings remain inexpensive during capture. Longer-window
+host/device clock comparisons run in the offline checker and report timing
+uncertainty separately from corruption/loss. A passing native/accounting check
+still cannot establish physical sample continuity or an exact sampling trigger.

@@ -47,6 +47,8 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
     prefixes, previous = {}, {}
     streams = {}
     total, discontinuity_count = 0, 0
+    clock_windows, clock_warnings = {}, []
+    clock_comparisons = clock_warning_count = 0
     try:
         metadata = json.loads((path / "metadata.json").read_text())
         streams = {key: Stream(**value) for key, value in metadata["streams"].items()}
@@ -59,6 +61,9 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
                             or header["session_id"] != metadata["session_id"]
                             or not isinstance(header["generation"], int) or header["generation"] < 1):
                         raise ValueError("Record ordering/session mismatch")
+                    segment = f"{metadata['session_id']}:{header['generation']}"
+                    if header.get("segment_id", segment) != segment:
+                        raise ValueError("Record segment/generation mismatch")
                     if batch.stream in previous:
                         old, old_generation, old_mono, old_utc, old_count = previous[batch.stream]
                         units = 1_000_000 if "uptime_ms" in batch.timestamp_provenance else 1
@@ -80,6 +85,27 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
                             raise ValueError("Connection generation regressed")
                     previous[batch.stream] = (batch.device_timestamp, header["generation"],
                                              batch.monotonic_ns, batch.utc_ns, batch.count)
+                    # Receipt time is independent elapsed-delivery evidence, not
+                    # proof of conversion time. A growing backlog can also disagree.
+                    if metadata.get("provenance") == "PHYSICAL":
+                        window = clock_windows.get(batch.stream)
+                        units = 1_000_000 if "uptime_ms" in batch.timestamp_provenance else 1
+                        if (window is None or window[0] != header["generation"]
+                                or batch.device_timestamp <= window[1]
+                                or batch.monotonic_ns <= window[2]):
+                            clock_windows[batch.stream] = (header["generation"], batch.device_timestamp, batch.monotonic_ns)
+                        elif batch.monotonic_ns - window[2] >= 10e9:
+                            device_seconds = (batch.device_timestamp - window[1]) * units / 1e9
+                            host_seconds = (batch.monotonic_ns - window[2]) / 1e9
+                            clock_comparisons += 1
+                            if abs(device_seconds - host_seconds) > max(.5, host_seconds * .02):
+                                clock_warning_count += 1
+                                if len(clock_warnings) < 100:
+                                    clock_warnings.append({"stream": batch.stream, "sequence": total,
+                                        "device_seconds": device_seconds, "host_seconds": host_seconds,
+                                        "kind": "clock_or_delivery_disagreement", "cause": "unknown",
+                                        "missing_samples": None})
+                            clock_windows[batch.stream] = (header["generation"], batch.device_timestamp, batch.monotonic_ns)
                     counts[batch.stream] += batch.count
                     batches[batch.stream] += 1
                     hashes.setdefault(batch.stream, hashlib.sha256()).update(batch.data)
@@ -110,7 +136,7 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
             elif any(counts.get(key, 0) == 0 for key in streams):
                 acquisition = "INCOMPLETE"
                 reasons.append("An enabled stream has no samples")
-            elif account.get("gaps") or discontinuities:
+            elif account.get("gaps") or discontinuities or clock_warning_count:
                 acquisition = "UNKNOWN"
                 reasons.append("Continuity/loss location is unknown")
             else:
@@ -150,6 +176,10 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
             "sha256": digests, "valid_prefixes": prefixes, "records": total,
             "issues": issues, "reasons": reasons, "discontinuities": discontinuities,
             "discontinuity_count": discontinuity_count,
+            "timing_consistency": ("SUSPECT" if discontinuity_count or clock_warning_count else
+                                   "CONSISTENT" if clock_comparisons else "NOT_ASSESSED"),
+            "clock_comparisons": clock_comparisons, "clock_warning_count": clock_warning_count,
+            "clock_warnings": clock_warnings,
             "confirmed_device_loss": None, "unknown_missing_samples": None}
 
 
