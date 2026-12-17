@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import threading
 import time
 import uuid
 import zipfile
@@ -19,6 +20,8 @@ import zlib
 from .model import Batch, Stream
 
 MAGIC = b"ECGBAT1\n"
+_PROCESS_PID = os.getpid()
+_PROCESS_ID = str(uuid.uuid4())
 
 
 def sync_directory(path: Path) -> None:
@@ -65,6 +68,15 @@ class Store:
             raise ValueError("Unknown recording streams")
         output.mkdir(parents=True, exist_ok=True)
         self.session_id = str(uuid.uuid4())
+        global _PROCESS_PID, _PROCESS_ID
+        if os.getpid() != _PROCESS_PID:
+            _PROCESS_PID, _PROCESS_ID = os.getpid(), str(uuid.uuid4())
+        self.host = {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                     "process_id": _PROCESS_ID, "pid": _PROCESS_PID,
+                     "monotonic_ns": time.monotonic_ns(), "utc_ns": time.time_ns()}
+        self._snapshot_lock = threading.Lock()
+        self._written: dict = {}
+        self._durable: dict = {"counts": {}, "stream_boundaries": {}, "last_commit_ns": 0}
         label = re.sub(r"[^A-Za-z0-9_-]", "_", sensor)[:48] or "sensor"
         rates = "_".join(f"{key}{value.rate}" for key, value in streams.items())
         name = f"{datetime.now().astimezone():%Y%m%dT%H%M%S%z}_{label}_{rates}_{self.session_id[:8]}"
@@ -75,7 +87,7 @@ class Store:
         self.metadata = {"format": 1, "session_id": self.session_id,
                          "started": datetime.now().astimezone().isoformat(),
                          "requested_sensor": sensor, "streams": {k: asdict(v) for k, v in streams.items()},
-                         "logs": logs, "provenance": provenance,
+                         "logs": logs, "provenance": provenance, "host": self.host,
                          "runtime": {"bleak": version("bleak"), "dbus-fast": version("dbus-fast")},
                          "commit_seconds": commit_seconds, "rotate_bytes": rotate_bytes}
         atomic_json(self.path / "metadata.json", self.metadata)
@@ -115,6 +127,7 @@ class Store:
     def append(self, batch: Batch, generation: int) -> None:
         header = {"sequence": self.sequence, "sample_index": self.counts[batch.stream],
                   "session_id": self.session_id, "generation": generation,
+                  "segment_id": f"{self.session_id}:{generation}",
                   "stream": batch.stream, "count": batch.count,
                   "device_timestamp": batch.device_timestamp,
                   "timestamp_provenance": batch.timestamp_provenance,
@@ -141,7 +154,11 @@ class Store:
             self.oldest_uncommitted_ns = batch.monotonic_ns
         self.boundaries[batch.stream] = {"device_timestamp": batch.device_timestamp,
                                          "receipt_monotonic_ns": batch.monotonic_ns,
-                                         "generation": generation, "sequence": self.sequence - 1}
+                                         "generation": generation, "sequence": self.sequence - 1,
+                                         "sample_count": self.counts[batch.stream],
+                                         "segment_id": header["segment_id"]}
+        with self._snapshot_lock:
+            self._written = dict(self.counts)
         if self.metadata["logs"]:
             if self.log is None:
                 self.log = (self.path / "debug.jsonl").open("a", buffering=65536)
@@ -161,18 +178,28 @@ class Store:
         now = time.monotonic_ns()
         latency = now - self.oldest_uncommitted_ns if self.oldest_uncommitted_ns else 0
         self.max_commit_latency_ns = max(self.max_commit_latency_ns, latency)
-        atomic_json(self.path / "progress.json", {"counts": dict(self.counts),
+        progress = {"counts": dict(self.counts),
                     "batches": dict(self.batches), "records": self.sequence,
-                    "prefixes": self.prefixes, "last_commit_ns": now,
+                    "prefixes": dict(self.prefixes), "last_commit_ns": now,
                     "last_receipt_ns": self.last_receipt_ns,
-                    "stream_boundaries": self.boundaries,
-                    "max_commit_latency_ns": self.max_commit_latency_ns})
-        self.committed = dict(self.counts)
+                    "stream_boundaries": dict(self.boundaries),
+                    "max_commit_latency_ns": self.max_commit_latency_ns}
+        atomic_json(self.path / "progress.json", progress)
+        with self._snapshot_lock:
+            self.committed = dict(self.counts)
+            self._durable = progress
         self.last_commit_ns = time.monotonic_ns()
         if self.oldest_uncommitted_ns:
             self.max_commit_latency_ns = max(self.max_commit_latency_ns, self.last_commit_ns - self.oldest_uncommitted_ns)
         self.oldest_uncommitted_ns = 0
         self.last_sync = time.monotonic()
+
+    def snapshot(self) -> dict:
+        """Publish only after progress replacement succeeds; never hold across I/O."""
+        with self._snapshot_lock:
+            return {"written": dict(self._written), **self._durable,
+                    "counts": dict(self._durable["counts"]),
+                    "stream_boundaries": {k: dict(v) for k, v in self._durable["stream_boundaries"].items()}}
 
     def close(self) -> None:
         try:

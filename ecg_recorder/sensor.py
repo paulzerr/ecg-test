@@ -89,9 +89,9 @@ class BleSource:
         raise ConnectionError("Selected compatible sensor not found")
 
     async def run(self, emit, ready) -> None:
-        address, expected = await self._locate()
         disconnected = asyncio.Event()
         try:
+            address, expected = await self._locate()
             async with BleakClient(address, disconnected_callback=lambda _: disconnected.set(), timeout=10) as client:
                 # Bleak can report a failed internal connect attempt before succeeding.
                 disconnected.clear()

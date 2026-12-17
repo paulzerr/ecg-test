@@ -25,6 +25,14 @@ anchor/provenance and host monotonic/UTC receipt nanoseconds. Sequence starts at
 zero across all streams; sample indices count retained samples within each stream.
 They do not prove continuity over a radio outage.
 
+New sessions include Linux host boot identity, a process-instance UUID/PID and
+paired host clocks in metadata. Each native header has a segment ID formed from
+session UUID and connection generation. Essential `segment_start`/`segment_end`
+events retain reasons and accepted boundaries; process restart creates a new
+session, without appending to interrupted originals. Host identity is not proof
+of sensor boot identity. Recording becomes ready only after every enabled stream
+has fresh data durably committed in its current generation.
+
 Movesense ECG is int32 little endian ADC counts; acceleration, gyro and magnetic
 vectors are original little endian float32 words, in m/s², degrees/s and µT.
 Each vector sample has three axes. Device timestamps are unsigned uint32 uptime

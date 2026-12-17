@@ -42,6 +42,11 @@ class Recorder:
         self._first_streams: set[str] = set()
         self._lifecycle_lock = asyncio.Lock()
         self._writer_finished, self._abandoned = False, False
+        self._inflight = 0
+        self._pending_batches = 0
+        self._generation_started = 0.0
+        self._segment_generation = None
+        self._healthy_since = None
 
     async def start(self) -> "Recorder":
         async with self._lifecycle_lock:
@@ -88,8 +93,9 @@ class Recorder:
                 self.error = "Intake queue exhausted: software loss"
                 return
             self.accepted[batch.stream] += batch.count
+            self._pending_batches += 1
             self.queued_bytes += len(batch.data) + len(batch.protocol)
-            self.high_water_batches = max(self.high_water_batches, self.queue.qsize())
+            self.high_water_batches = max(self.high_water_batches, self._pending_batches)
             self.high_water_bytes = max(self.high_water_bytes, self.queued_bytes)
             self.last_arrival[batch.stream] = self.clock()
             if batch.stream in self._first_streams:
@@ -115,8 +121,12 @@ class Recorder:
                         batch = None
                     if batch is not None:
                         with self.lock:
-                            self.queued_bytes -= len(batch.data) + len(batch.protocol)
+                            self._inflight = 1
                         self.store.append(batch, generation)
+                        with self.lock:
+                            self.queued_bytes -= len(batch.data) + len(batch.protocol)
+                            self._pending_batches -= 1
+                            self._inflight = 0
                         self.queue.task_done()
                     if time.monotonic() - self.store.last_sync >= self.store.commit_seconds:
                         events.flush()
@@ -166,31 +176,56 @@ class Recorder:
                 raise
         if not self.desired:
             raise asyncio.CancelledError()
-        self.last_arrival = dict.fromkeys(self.source.streams, self.clock())
-        self._first_streams = set(self.source.streams)
         with self.lock:
+            if not self.desired or generation != self.generation:
+                raise asyncio.CancelledError()
+            self.last_arrival = {}
+            self._generation_started = self.clock()
+            self._first_streams = set(self.source.streams)
             self.active_generation = generation
-        self.state = "recording"
+            self._segment_generation = generation
+            self._healthy_since = None
+            self.state = "starting"
+        self.event("segment_start", generation=generation,
+                   segment_id=f"{self.store.session_id}:{generation}", host=self.store.host,
+                   accepted=dict(self.accepted))
         self.event("connected", generation=generation, identity=identity)
 
     async def _attempt(self, generation: int) -> None:
         acquisition = asyncio.create_task(self.source.run(
             lambda batch: self.submit(batch, generation), lambda: self._ready(generation)))
+        reason = "Source stream ended"
         try:
             while not acquisition.done():
                 await asyncio.sleep(0.02)
                 if self.error:
                     raise RuntimeError(self.error)
-                if self.state == "recording":
-                    silent = [key for key, last in self.last_arrival.items()
-                              if self.clock() - last > self.stall_seconds]
+                if self.state in {"starting", "recording"}:
+                    now = self.clock()
+                    silent = [key for key in self.source.streams
+                              if now - self.last_arrival.get(key, self._generation_started) > self.stall_seconds]
                     if silent:
                         raise ConnectionError("Silent streams: " + ", ".join(silent))
+                    durable = self.store.snapshot()["stream_boundaries"]
+                    fresh = all(key in durable and durable[key]["generation"] == generation
+                                and 0 <= time.monotonic_ns() - durable[key]["receipt_monotonic_ns"]
+                                < self.stall_seconds * 1e9 for key in self.source.streams)
+                    if self.desired and self.active_generation == generation:
+                        self.state = "recording" if fresh else "starting"
+                        self._healthy_since = (self._healthy_since or now) if fresh else None
             await acquisition
             raise ConnectionError("Source stream ended unexpectedly")
+        except BaseException as error:
+            reason = "Stop requested" if not self.desired else str(error) or type(error).__name__
+            raise
         finally:
             with self.lock:
                 self.active_generation = None
+            if self._segment_generation == generation:
+                self.event("segment_end", generation=generation,
+                           segment_id=f"{self.store.session_id}:{generation}", reason=reason,
+                           accepted=dict(self.accepted), last_arrivals=dict(self.last_arrival))
+                self._segment_generation = None
             acquisition.cancel()
             try:
                 await asyncio.wait_for(acquisition, timeout=5)
@@ -207,7 +242,9 @@ class Recorder:
                 try:
                     await self._attempt(self.generation)
                 except ConnectionError as error:
-                    failures += 1
+                    failures = (1 if self._healthy_since is not None
+                                and self.clock() - self._healthy_since >= self.stall_seconds
+                                else failures + 1)
                     if not self.desired:
                         break
                     self.state = "reconnecting"
@@ -271,15 +308,20 @@ class Recorder:
 
     def accounting(self) -> dict:
         with self.lock:
+            durable = self.store.snapshot()
             return {"received": dict(self.received), "accepted": dict(self.accepted),
                     "rejected": dict(self.rejected), "queued_bytes": self.queued_bytes,
-                    "queued_batches": self.queue.qsize(), "written": dict(self.store.counts),
-                    "committed": dict(self.store.committed), "error": self.error,
+                    "queued_batches": self._pending_batches,
+                    "inflight_batches": self._inflight, "written": durable["written"],
+                    "committed": durable["counts"], "error": self.error,
                     "state": self.state, "provenance": self.source.provenance,
                     "high_water_batches": self.high_water_batches,
                     "high_water_bytes": self.high_water_bytes,
                     "stale_batches_fenced": self.stale_batches,
                     "last_arrivals": dict(self.last_arrival),
                     "last_commit_ns": self.store.last_commit_ns,
+                    "durable_boundaries": durable["stream_boundaries"],
+                    "durable_lag_seconds": {key: max(0, (time.monotonic_ns() - v["receipt_monotonic_ns"]) / 1e9)
+                                            for key, v in durable["stream_boundaries"].items()},
                     "max_commit_latency_ns": self.store.max_commit_latency_ns,
                     "gaps": list(self.gaps), "essential_events": self._event_count}
