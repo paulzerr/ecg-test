@@ -30,7 +30,7 @@ class BleSource:
     provenance = "PHYSICAL"
 
     def __init__(self, selection: str | None = None, *, sensor_family: str | None = None,
-                 ecg_rate: int | str | None = None, motion_rate: int | str | None = 52,
+                 ecg_rate: int | str | None = None, motion_rate: int | str | None = "default",
                  settings_path: Path | None = None, remember: bool = True,
                  motion_channels: tuple[str, ...] = ("acc", "gyro", "magn"),
                  evidence_folder: Path | None = None):
@@ -44,7 +44,9 @@ class BleSource:
             raise ValueError("Unknown sensor family")
         self.selection, self.sensor_family = selection, sensor_family
         self.ecg_rate = ecg_rate if ecg_rate is not None else 512 if sensor_family == "movesense" else 130
-        self.motion_rate, self.settings_path, self.remember = motion_rate, settings_path, remember
+        self.requested_motion_rate = motion_rate
+        self.motion_rate = (52 if sensor_family == "movesense" else 25) if motion_rate == "default" else motion_rate
+        self.settings_path, self.remember = settings_path, remember
         if not motion_channels or not set(motion_channels) <= {"acc", "gyro", "magn"}:
             raise ValueError("Invalid motion channel selection")
         self.motion_channels = motion_channels
@@ -81,6 +83,8 @@ class BleSource:
                 self.sensor_family = device["family"]
                 if self.requested_ecg_rate is None:
                     self.ecg_rate = 512 if self.sensor_family == "movesense" else 130
+                if self.requested_motion_rate == "default":
+                    self.motion_rate = 52 if self.sensor_family == "movesense" else 25
             return device["address"], self.pinned or device["name"].split()[-1]
         raise ConnectionError("Selected compatible sensor not found")
 
@@ -89,6 +93,10 @@ class BleSource:
         disconnected = asyncio.Event()
         try:
             async with BleakClient(address, disconnected_callback=lambda _: disconnected.set(), timeout=10) as client:
+                # Bleak can report a failed internal connect attempt before succeeding.
+                disconnected.clear()
+                if not client.is_connected:
+                    raise ConnectionError("Bluetooth link disconnected during connection")
                 if self.sensor_family == "movesense":
                     link = movesense.GspLink(client, emit)
                     if self.evidence_folder:
@@ -140,25 +148,37 @@ class BleSource:
                         "serial": self.pinned, "family": self.sensor_family, "address": address})
                 await ready()
                 self.last_wire_fixture = link.wire_fixture if self.sensor_family == "movesense" else []
-                if self.sensor_family == "movesense":
-                    for path, channels, count in subscriptions:
-                        reference = link.reference + 1
-                        link.frames.profiles[reference] = (channels, count)
-                        await link.command(1, path)
-                else:
-                    await client.start_notify(polar.DATA, link.notify)
-                    for kind, payload in subscriptions:
-                        await link.command(2, kind, payload)
-                lost = asyncio.create_task(disconnected.wait())
+                started: list[int] = []
+                lost = None
                 try:
+                    if self.sensor_family == "movesense":
+                        for path, channels, count in subscriptions:
+                            reference = link.reference + 1
+                            link.frames.profiles[reference] = (channels, count)
+                            await link.command(1, path)
+                    else:
+                        await client.start_notify(polar.DATA, link.notify)
+                        for kind, payload in subscriptions:
+                            await link.command(2, kind, payload)
+                            started.append(kind)
+                    lost = asyncio.create_task(disconnected.wait())
                     done, _ = await asyncio.wait([lost, link.failure], return_when=asyncio.FIRST_COMPLETED)
                     if link.failure in done:
                         raise link.failure.result()
                     raise ConnectionError("Bluetooth link disconnected")
                 finally:
-                    lost.cancel()
-                    await asyncio.gather(lost, return_exceptions=True)
-                    # The connection context disposes subscriptions, including partial setup.
+                    if lost is not None:
+                        lost.cancel()
+                        await asyncio.gather(lost, return_exceptions=True)
+                    if self.sensor_family == "polar" and started and client.is_connected:
+                        try:
+                            # Leave time for disconnect within the recorder's 5 s cleanup budget.
+                            async with asyncio.timeout(4):
+                                for kind in reversed(started):
+                                    await link.command(3, kind)
+                        except (BleakError, OSError, asyncio.TimeoutError, ValueError) as error:
+                            raise RuntimeError(f"Polar stream cleanup failed: {error}") from error
+                    # The connection context also disposes partially started subscriptions.
         except (BleakError, OSError, asyncio.TimeoutError) as error:
             self.address = None  # Rediscovery is still pinned to the same serial.
             raise ConnectionError(str(error)) from error

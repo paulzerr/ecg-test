@@ -18,17 +18,17 @@ from .settings import read_settings, save_settings
 def rate(value: str) -> int | str | None:
     if value == "off":
         return None
-    if value == "max":
+    if value in ("max", "default"):
         return value
     result = int(value)
     if result <= 0:
-        raise argparse.ArgumentTypeError("Rate must be positive, max or off")
+        raise argparse.ArgumentTypeError("Rate must be positive, default, max or off")
     return result
 
 
 def ecg_rate(value: str) -> int | str:
     result = rate(value)
-    if result is None:
+    if result is None or result == "default":
         raise argparse.ArgumentTypeError("ECG rate must be positive or max")
     return result
 
@@ -44,7 +44,8 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--sensor", help="Exact serial, full advertised name or Bluetooth address")
         command.add_argument("--family", choices=("movesense", "polar"))
         command.add_argument("--ecg-rate", type=ecg_rate)
-        command.add_argument("--motion-rate", type=rate, default=52)
+        command.add_argument("--motion-rate", type=rate, default="default",
+                             help="Motion Hz, max or off; default: Movesense 52, Polar 25")
         command.add_argument("--motion-channels", nargs="+", choices=("acc", "gyro", "magn"),
                              default=("acc", "gyro", "magn"))
         command.add_argument("--seconds", type=float, default=10 if name == "diagnostics" else None)

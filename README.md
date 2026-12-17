@@ -65,6 +65,10 @@ Ctrl-C or SIGTERM requests Stop and waits for drain/sync/finalization. `--second
 sets a recording deadline including connection time. `--motion-rate off` disables
 motion. `--motion-rate max` requests the maximum common advertised motion rate;
 this is a stress setting, not a qualification. Unsupported settings fail visibly.
+Omitting `--motion-rate` selects nominal 52 Hz for Movesense or 25 Hz for Polar,
+including when the family is discovered from the selected sensor. Polar Stop
+requests explicit PMD stream termination before disconnect; failed termination
+is reported as a recording failure. No recorded sample bytes are changed.
 `--logs` pins detailed logs on for that session.
 
 Normal physical recording remembers the output folder and verified sensor's
