@@ -36,12 +36,13 @@ def settings(payload: bytes) -> dict[int, list[int]]:
             raise ValueError("Truncated PMD setting")
         key, count = payload[offset:offset + 2]
         offset += 2
-        if key not in (0, 1, 2, 4) or count == 0 or offset + count * 2 > len(payload):
+        width = 1 if key == 4 else 2
+        if key not in (0, 1, 2, 4) or count == 0 or offset + count * width > len(payload):
             raise ValueError("Unknown/truncated PMD setting layout")
         if key in result:
             raise ValueError("Repeated PMD setting")
-        result[key] = list(struct.unpack_from(f"<{count}H", payload, offset))
-        offset += count * 2
+        result[key] = list(struct.unpack_from(f"<{count}{'B' if width == 1 else 'H'}", payload, offset))
+        offset += count * width
     return result
 
 
@@ -49,6 +50,7 @@ class PmdLink:
     def __init__(self, client, emit):
         self.client, self.emit = client, emit
         self.pending = None
+        self.lock = asyncio.Lock()
         self.failure = asyncio.get_running_loop().create_future()
         self.streams = {}
 
@@ -71,13 +73,14 @@ class PmdLink:
                 self.failure.set_result(error)
 
     async def command(self, code: int, kind: int, payload: bytes = b"") -> bytes:
-        future = asyncio.get_running_loop().create_future()
-        self.pending = (code, kind, future)
-        try:
-            await self.client.write_gatt_char(CONTROL, bytes([code, kind]) + payload, response=True)
-            return await asyncio.wait_for(future, 5)
-        finally:
-            self.pending = None
+        async with self.lock:
+            future = asyncio.get_running_loop().create_future()
+            self.pending = (code, kind, future)
+            try:
+                await self.client.write_gatt_char(CONTROL, bytes([code, kind]) + payload, response=True)
+                return await asyncio.wait_for(future, 5)
+            finally:
+                self.pending = None
 
     async def prepare(self, ecg_rate: int, motion_rate: int | str | None) -> tuple[dict, list]:
         feature = bytes(await self.client.read_gatt_char(CONTROL))

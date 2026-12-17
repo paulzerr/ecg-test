@@ -183,7 +183,8 @@ async def prepare(link: GspLink, ecg_rate: int | str, motion_rate: int | str | N
         if resource is None:
             raise ValueError(f"Unsupported combined motion shape {keys}")
         streams.update({key: Stream(chosen, "float32le", unit, 3) for key, unit in channels})
-        subscriptions.append((f"/Meas/{resource}/{chosen}", keys, 8))
+        # Native motion arrays: 1/2/4 vectors at 13/26/52 Hz, then 8.
+        subscriptions.append((f"/Meas/{resource}/{chosen}", keys, {13: 1, 26: 2, 52: 4}.get(chosen, 8)))
     identity.update(capabilities=link.capabilities, unavailable=unavailable,
-                    wire_profile="GSP native arrays; motion batch size 8; physical validation pending")
+                    wire_profile="GSP native arrays; rate-dependent motion batch size; ECG ArraySize from Info")
     return identity, streams, subscriptions

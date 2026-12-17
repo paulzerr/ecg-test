@@ -63,7 +63,9 @@ def check_session(path: Path, expected: dict | None = None) -> dict:
                         old, old_generation, old_mono, old_utc, old_count = previous[batch.stream]
                         units = 1_000_000 if "uptime_ms" in batch.timestamp_provenance else 1
                         delta = (batch.device_timestamp - old) * units
-                        expected_delta = old_count * 1e9 / streams[batch.stream].rate
+                        # The distance between last-sample anchors spans the new batch.
+                        anchor_count = batch.count if "batch_last_anchor" in batch.timestamp_provenance else old_count
+                        expected_delta = anchor_count * 1e9 / streams[batch.stream].rate
                         if delta <= 0 or abs(delta - expected_delta) > max(2e6, expected_delta * 0.2):
                             discontinuity_count += 1
                             if len(discontinuities) < 100:

@@ -32,8 +32,11 @@ milliseconds, retained as batch-first anchors without per-sample interpolation.
 Combined arrays preserve the original order within each channel. GSP protocol
 metadata stores subscription reference plus original timestamp bytes. Fragment
 assembly is bounded by the explicit stream shape; incomplete/new or orphaned
-continuations fail explicitly. Motion batch size eight remains a provisional
-profile requiring physical confirmation.
+continuations fail explicitly. Motion profiles use 1/2/4 vectors at nominal
+13/26/52 Hz and eight at 104 Hz and higher. These match the manufacturer's
+[batching description](https://stackoverflow.com/a/61403784) and this unit's saved
+ACC captures at 13–833 Hz. Combined motion and 1666 Hz still need physical
+qualification; an advertised rate alone does not establish reliable coverage.
 
 Polar ECG uses signed int24 little endian µV. Acceleration supports native signed
 int8/16/24 little endian millig vectors when consistent with chosen settings.

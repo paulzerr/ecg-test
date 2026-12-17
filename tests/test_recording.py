@@ -10,7 +10,7 @@ import unittest
 from ecg_recorder.checker import check_session, check_bundle
 from ecg_recorder.diagnostics import (capture, exact, normal, overload, storage_failure,
                                        reconnect, stop_races, corrupt_and_clocks, clock_changes, process_death)
-from ecg_recorder.model import Batch
+from ecg_recorder.model import Batch, Stream
 from ecg_recorder.recorder import Recorder
 from ecg_recorder.replay import SyntheticSource
 from ecg_recorder.store import Store, deliver
@@ -62,6 +62,29 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_clock_reset_wrap_and_host_change(self):
         await clock_changes(self.output)
+
+    async def test_variable_batches_use_first_or_last_anchor_counts_and_detect_a_gap(self):
+        for anchor in ("first", "last"):
+            with self.subTest(anchor=anchor):
+                streams = {"acc": Stream(100, "int16le", "millig", 3)}
+                store = Store(self.output, anchor, streams)
+                # Same acquisition: batch sizes 1, 8, 2; then a 500 ms hole.
+                timestamps = [1000, 1010, 1090, 1610] if anchor == "first" else [1000, 1080, 1100, 1620]
+                for count, timestamp in zip([1, 8, 2, 2], timestamps):
+                    provenance = ("movesense_uptime_ms_batch_first_anchor" if anchor == "first"
+                                  else "polar_epoch2000_ns_batch_last_anchor_untrusted")
+                    store.append(Batch.received("acc", b"\0" * count * 6, count,
+                                               timestamp if anchor == "first" else timestamp * 1_000_000,
+                                               provenance), 1)
+                store.close()
+                try:
+                    result = check_session(store.path)
+                    self.assertEqual(result["file_integrity"], "PASS")
+                    self.assertEqual(result["discontinuity_count"], 1)
+                    self.assertEqual(result["discontinuities"][0]["sequence"], 3)
+                    self.assertIsNone(result["discontinuities"][0]["missing_samples"])
+                finally:
+                    store.owner_lock.close()
 
     async def test_process_death_at_storage_boundaries(self):
         await process_death(self.output)
