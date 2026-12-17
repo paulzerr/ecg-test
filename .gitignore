@@ -1,0 +1,20 @@
+__pycache__/
+*.egg-info/
+.venv/
+recordings/
+core
+core.*
+references/bleakheart/
+references/polar-ble-sdk/
+references/movesense-device-lib/
+.ecg-settings.json
+artifacts/cli-smoke/
+artifacts/investigation-*/
+artifacts/investigation-*.zip
+
+# Local investigations are not SDK changes.
+/artifacts/
+/references/
+/tools/
+/docs/SENSOR_TIMING_INVESTIGATION.md
+/docs/BLEAKHEART_COMPARISON.md

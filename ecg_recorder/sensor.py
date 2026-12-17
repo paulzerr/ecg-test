@@ -1,0 +1,164 @@
+"""Discovery, verified identity, capabilities and subscription lifetime."""
+
+import asyncio
+from pathlib import Path
+import time
+from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakError
+
+from .model import Stream
+from . import movesense, polar
+from .settings import read_settings, save_settings
+from .store import atomic_json
+
+
+def family(name: str) -> str | None:
+    if name.startswith("Movesense"):
+        return "movesense"
+    if name.startswith("Polar H10"):
+        return "polar"
+    return None
+
+
+async def discover(seconds: float = 5) -> list[dict]:
+    devices = await BleakScanner.discover(timeout=seconds)
+    return [{"address": device.address, "name": device.name, "family": family(device.name or "")}
+            for device in devices if family(device.name or "")]
+
+
+class BleSource:
+    provenance = "PHYSICAL"
+
+    def __init__(self, selection: str | None = None, *, sensor_family: str | None = None,
+                 ecg_rate: int | str | None = None, motion_rate: int | str | None = 52,
+                 settings_path: Path | None = None, remember: bool = True,
+                 motion_channels: tuple[str, ...] = ("acc", "gyro", "magn"),
+                 evidence_folder: Path | None = None):
+        saved = read_settings(settings_path).get("sensor", {}) if settings_path else {}
+        if not isinstance(saved, dict):
+            saved = {}
+        self.requested_family, self.requested_ecg_rate = sensor_family, ecg_rate
+        remembered_family = saved.get("family")
+        sensor_family = sensor_family or (remembered_family if remembered_family in ("movesense", "polar") else "movesense")
+        if sensor_family not in {"movesense", "polar"}:
+            raise ValueError("Unknown sensor family")
+        self.selection, self.sensor_family = selection, sensor_family
+        self.ecg_rate = ecg_rate if ecg_rate is not None else 512 if sensor_family == "movesense" else 130
+        self.motion_rate, self.settings_path, self.remember = motion_rate, settings_path, remember
+        if not motion_channels or not set(motion_channels) <= {"acc", "gyro", "magn"}:
+            raise ValueError("Invalid motion channel selection")
+        self.motion_channels = motion_channels
+        self.evidence_folder = evidence_folder
+        self.last_wire_fixture: list[dict] = []
+        self.label = selection or sensor_family
+        self.streams = {"ecg": Stream(512 if self.ecg_rate == "max" else self.ecg_rate, "int32le" if sensor_family == "movesense" else "int24le",
+                                       "ADC counts" if sensor_family == "movesense" else "uV")}
+        self.identity = {}
+        self.pinned = None
+        self.address = None
+        self._used_cached = False
+
+    async def _locate(self) -> tuple[str, str | None]:
+        if self.address:
+            return self.address, self.pinned
+        saved = read_settings(self.settings_path).get("sensor", {}) if self.settings_path else {}
+        if not isinstance(saved, dict):
+            saved = {}
+        if (not self.selection and not self._used_cached and saved.get("family") == self.sensor_family
+                and saved.get("address") and saved.get("serial")):
+            self._used_cached = True
+            return saved["address"], saved["serial"]
+        devices = await discover()
+        for device in devices:
+            if (device["family"] != self.sensor_family
+                    and (self.requested_family is not None or not self.selection)):
+                continue
+            if self.pinned and not device["name"].endswith(self.pinned):
+                continue
+            if self.selection and self.selection not in {device["address"], device["name"], device["name"].split()[-1]}:
+                continue
+            if self.selection and self.requested_family is None:
+                self.sensor_family = device["family"]
+                if self.requested_ecg_rate is None:
+                    self.ecg_rate = 512 if self.sensor_family == "movesense" else 130
+            return device["address"], self.pinned or device["name"].split()[-1]
+        raise ConnectionError("Selected compatible sensor not found")
+
+    async def run(self, emit, ready) -> None:
+        address, expected = await self._locate()
+        disconnected = asyncio.Event()
+        try:
+            async with BleakClient(address, disconnected_callback=lambda _: disconnected.set(), timeout=10) as client:
+                if self.sensor_family == "movesense":
+                    link = movesense.GspLink(client, emit)
+                    if self.evidence_folder:
+                        self.evidence_folder.mkdir(parents=True, exist_ok=True)
+                        descriptor = next(d for d in client.services.get_characteristic(movesense.NOTIFY).descriptors
+                                          if d.uuid.startswith("00002902"))
+                        before = bytes(await client.read_gatt_descriptor(descriptor.handle)).hex()
+                        snapshot = self.evidence_folder / f"notifications-before-{time.time_ns()}.json"
+                        await asyncio.to_thread(atomic_json, snapshot, {"address": address,
+                            "cccd_handle": descriptor.handle, "original": before, "planned": "0100"})
+                        print(f"Saved {snapshot}: notifications {before} -> 0100", flush=True)
+                    await client.start_notify(movesense.NOTIFY, link.notify)
+                    identity, streams, subscriptions = await movesense.prepare(link, self.ecg_rate, self.motion_rate,
+                                                                              self.motion_channels)
+                else:
+                    link = polar.PmdLink(client, emit)
+                    await client.start_notify(polar.CONTROL, link.control)
+                    capabilities, subscriptions = await link.prepare(self.ecg_rate, self.motion_rate)
+                    streams = link.streams
+                    async def read(uuid: str) -> str:
+                        return bytes(await client.read_gatt_char(f"0000{uuid}-0000-1000-8000-00805f9b34fb")).decode().strip("\0")
+                    identity = {"family": "polar", "serial": await read("2a25"), "model": await read("2a24"),
+                                "firmware": await read("2a26"), "capabilities": capabilities,
+                                "unavailable": {"gyro": "H10 PMD has no gyroscope", "magn": "H10 PMD has no magnetometer"}}
+                if expected and identity["serial"] != expected:
+                    if not self.pinned and not self.selection:
+                        self.address = None
+                        raise ConnectionError("Stale cached identity; rediscovering verified sensor")
+                    raise ValueError("Connected sensor identity differs from selected/saved identity")
+                if self.pinned and identity["serial"] != self.pinned:
+                    self.address = None
+                    raise ConnectionError("Stale address; rediscovering the pinned sensor")
+                self.identity, self.streams = identity, streams
+                self.pinned, self.address = identity["serial"], address
+                if self.sensor_family == "movesense" and self.evidence_folder:
+                    for resource in ["ECG"] + (["Acc"] if "acc" in streams else []):
+                        await link.command(4, f"/Meas/{resource}/Config")
+                    plan = [{"path": path, "reference": link.reference + index + 1,
+                             "subscribe_hex": (bytes([1, link.reference + index + 1]) + path.encode()).hex(),
+                             "unsubscribe_hex": bytes([2, link.reference + index + 1]).hex()}
+                            for index, (path, _, _) in enumerate(subscriptions)]
+                    snapshot = self.evidence_folder / f"sensor-before-{time.time_ns()}.json"
+                    await asyncio.to_thread(atomic_json, snapshot, {"identity": identity,
+                        "original_responses": dict(link.capabilities), "connection_owned_subscriptions": [],
+                        "planned_subscriptions": plan})
+                    print(f"Saved {snapshot}; will subscribe: {[item['path'] for item in plan]}", flush=True)
+                if self.settings_path and self.remember:
+                    await asyncio.to_thread(save_settings, self.settings_path, sensor={
+                        "serial": self.pinned, "family": self.sensor_family, "address": address})
+                await ready()
+                self.last_wire_fixture = link.wire_fixture if self.sensor_family == "movesense" else []
+                if self.sensor_family == "movesense":
+                    for path, channels, count in subscriptions:
+                        reference = link.reference + 1
+                        link.frames.profiles[reference] = (channels, count)
+                        await link.command(1, path)
+                else:
+                    await client.start_notify(polar.DATA, link.notify)
+                    for kind, payload in subscriptions:
+                        await link.command(2, kind, payload)
+                lost = asyncio.create_task(disconnected.wait())
+                try:
+                    done, _ = await asyncio.wait([lost, link.failure], return_when=asyncio.FIRST_COMPLETED)
+                    if link.failure in done:
+                        raise link.failure.result()
+                    raise ConnectionError("Bluetooth link disconnected")
+                finally:
+                    lost.cancel()
+                    await asyncio.gather(lost, return_exceptions=True)
+                    # The connection context disposes subscriptions, including partial setup.
+        except (BleakError, OSError, asyncio.TimeoutError) as error:
+            self.address = None  # Rediscovery is still pinned to the same serial.
+            raise ConnectionError(str(error)) from error

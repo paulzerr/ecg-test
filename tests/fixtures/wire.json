@@ -1,0 +1,11 @@
+{
+  "provenance": "Constructed from documented little-endian wire layouts; not a sensor capture",
+  "gsp_hello": "0141424331323300485232006466750064656661756c7400322e332e3100",
+  "gsp_ecg": "02646400000000000080ffffffff00000000ffffff7f",
+  "gsp_ecg_values": [-2147483648, -1, 0, 2147483647],
+  "gsp_timestamp_ms": 100,
+  "pmd_ecg": "00010000000000000000000080ffffff000000ffff7f",
+  "pmd_ecg_values": [-8388608, -1, 0, 8388607],
+  "pmd_acc": "020200000000000000010080ffff0000ff7f0100feff",
+  "pmd_acc_values": [-32768, -1, 0, 32767, 1, -2]
+}

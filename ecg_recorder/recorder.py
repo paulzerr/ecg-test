@@ -1,0 +1,285 @@
+"""One acquisition owner, generation fencing and one bounded intake queue."""
+
+import asyncio
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+
+from .model import Batch
+from .store import Store
+
+
+class Recorder:
+    def __init__(self, source, output: Path, *, logs: bool = False, queue_batches: int = 8192,
+                 stall_seconds: float = 10, retry_seconds: float = 1,
+                 stop_seconds: float = 30, store_factory=Store, clock=time.monotonic):
+        if queue_batches < 1 or min(stall_seconds, stop_seconds) <= 0 or retry_seconds < 0:
+            raise ValueError("Invalid recorder limits")
+        self.source, self.output, self.logs = source, Path(output), logs
+        self.queue = queue.Queue(maxsize=queue_batches)
+        self.stall_seconds, self.retry_seconds = stall_seconds, retry_seconds
+        self.stop_seconds, self.store_factory, self.clock = stop_seconds, store_factory, clock
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.desired, self.state = False, "stopped"
+        self.generation, self.active_generation = 0, None
+        self.error = None
+        self.received, self.accepted, self.rejected = Counter(), Counter(), Counter()
+        self.last_arrival: dict[str, float] = {}
+        self.queued_bytes, self.high_water_batches, self.high_water_bytes = 0, 0, 0
+        self.stale_batches = 0
+        self.gaps: list[dict] = []
+        self.task = None
+        self.store = None
+        self.bundle = None
+        self._events = None
+        self._event_count = 0
+        self._owner_started = False
+        self._first_streams: set[str] = set()
+        self._lifecycle_lock = asyncio.Lock()
+        self._writer_finished, self._abandoned = False, False
+
+    async def start(self) -> "Recorder":
+        async with self._lifecycle_lock:
+            if self.task:
+                return self
+            self.store = await asyncio.to_thread(self.store_factory, self.output, self.source.label,
+                                                 self.source.streams, logs=self.logs,
+                                                 provenance=self.source.provenance)
+            self.desired, self.state = True, "connecting"
+            self._events = queue.Queue(maxsize=256)
+            self.writer = threading.Thread(target=self._write, name="ecg-writer", daemon=True)
+            self.writer.start()
+            self.task = asyncio.create_task(self._own(), name="ecg-acquisition")
+        return self
+
+    def event(self, kind: str, **fields: object) -> None:
+        record = {"kind": kind, "monotonic_ns": time.monotonic_ns(), "utc_ns": time.time_ns(), **fields}
+        try:
+            self._events.put_nowait(record)
+        except queue.Full:
+            self.error = "Essential event buffer exhausted"
+        self._event_count += 1
+
+    def submit(self, batch: Batch, generation: int) -> None:
+        """Synchronous callback entry; safe from a host callback thread."""
+        with self.lock:
+            if not self.desired or generation != self.active_generation:
+                self.stale_batches += 1
+                return
+            self.received[batch.stream] += batch.count
+            if self.error:
+                self.rejected[batch.stream] += batch.count
+                return
+            try:
+                batch.validate(self.source.streams)
+            except (ValueError, KeyError) as error:
+                self.rejected[batch.stream] += batch.count
+                self.error = f"Invalid data: {error}"
+                return
+            try:
+                self.queue.put_nowait((batch, generation))
+            except queue.Full:
+                self.rejected[batch.stream] += batch.count
+                self.error = "Intake queue exhausted: software loss"
+                return
+            self.accepted[batch.stream] += batch.count
+            self.queued_bytes += len(batch.data) + len(batch.protocol)
+            self.high_water_batches = max(self.high_water_batches, self.queue.qsize())
+            self.high_water_bytes = max(self.high_water_bytes, self.queued_bytes)
+            self.last_arrival[batch.stream] = self.clock()
+            if batch.stream in self._first_streams:
+                self._first_streams.remove(batch.stream)
+                self.event("first_data", stream=batch.stream, generation=generation,
+                           receipt_monotonic_ns=batch.monotonic_ns, device_timestamp=batch.device_timestamp)
+
+    def _write(self) -> None:
+        try:
+            with (self.store.path / "events.jsonl").open("a", buffering=65536) as events:
+                self.store.events = events
+                while not self.done.is_set() or not self.queue.empty() or not self._events.empty():
+                    # A bounded control drain prevents repeated reconnects starving data.
+                    for _ in range(32):
+                        try:
+                            event = self._events.get_nowait()
+                        except queue.Empty:
+                            break
+                        events.write(json.dumps(event) + "\n")
+                    try:
+                        batch, generation = self.queue.get(timeout=0.02)
+                    except queue.Empty:
+                        batch = None
+                    if batch is not None:
+                        with self.lock:
+                            self.queued_bytes -= len(batch.data) + len(batch.protocol)
+                        self.store.append(batch, generation)
+                        self.queue.task_done()
+                    if time.monotonic() - self.store.last_sync >= self.store.commit_seconds:
+                        events.flush()
+                        os.fsync(events.fileno())
+                        self.store.commit()
+                events.flush()
+                os.fsync(events.fileno())
+            self.store.close()
+        except Exception as error:
+            # Filesystem faults must disarm acquisition and preserve source files.
+            self.error = f"Storage failure: {type(error).__name__}: {error}"
+            if self.store.file:
+                try:
+                    self.store.file.close()
+                except OSError:
+                    pass
+            if self.store.log:
+                try:
+                    self.store.log.close()
+                except OSError:
+                    pass
+        finally:
+            with self.lock:
+                self._writer_finished = True
+                if self._abandoned:
+                    self.store.owner_lock.close()
+
+    async def _ready(self, generation: int) -> None:
+        if not self.desired or generation != self.generation:
+            raise asyncio.CancelledError()
+        identity = self.source.identity
+        if hasattr(self, "identity"):
+            keys = ("serial", "family", "model", "firmware")
+            if (any(identity.get(key) != self.identity.get(key) for key in keys)
+                    or self.source.streams != self.pinned_streams):
+                raise ValueError("Sensor identity, firmware or settings changed across reconnect")
+        else:
+            self.identity = dict(identity)
+            self.pinned_streams = dict(self.source.streams)
+            # A cancelled asyncio await cannot stop a filesystem worker. Join this
+            # short metadata operation before the owner can finalize the session.
+            configured = asyncio.create_task(asyncio.to_thread(self.store.configure, identity, self.pinned_streams))
+            try:
+                await asyncio.shield(configured)
+            except asyncio.CancelledError:
+                await configured
+                raise
+        if not self.desired:
+            raise asyncio.CancelledError()
+        self.last_arrival = dict.fromkeys(self.source.streams, self.clock())
+        self._first_streams = set(self.source.streams)
+        with self.lock:
+            self.active_generation = generation
+        self.state = "recording"
+        self.event("connected", generation=generation, identity=identity)
+
+    async def _attempt(self, generation: int) -> None:
+        acquisition = asyncio.create_task(self.source.run(
+            lambda batch: self.submit(batch, generation), lambda: self._ready(generation)))
+        try:
+            while not acquisition.done():
+                await asyncio.sleep(0.02)
+                if self.error:
+                    raise RuntimeError(self.error)
+                if self.state == "recording":
+                    silent = [key for key, last in self.last_arrival.items()
+                              if self.clock() - last > self.stall_seconds]
+                    if silent:
+                        raise ConnectionError("Silent streams: " + ", ".join(silent))
+            await acquisition
+            raise ConnectionError("Source stream ended unexpectedly")
+        finally:
+            with self.lock:
+                self.active_generation = None
+            acquisition.cancel()
+            try:
+                await asyncio.wait_for(acquisition, timeout=5)
+            except asyncio.CancelledError:
+                pass
+
+    async def _own(self) -> None:
+        self._owner_started = True
+        failures = 0
+        try:
+            while self.desired:
+                self.generation += 1
+                self.state = "reconnecting" if failures else "connecting"
+                try:
+                    await self._attempt(self.generation)
+                except ConnectionError as error:
+                    failures += 1
+                    if not self.desired:
+                        break
+                    self.state = "reconnecting"
+                    self.event("gap_start", reason=str(error), generation=self.generation,
+                               last_arrivals=self.last_arrival, missing_samples=None)
+                    # Detailed boundaries are streamed; the summary is bounded in RAM.
+                    if len(self.gaps) < 100:
+                        self.gaps.append({"generation": self.generation, "reason": str(error)})
+                    await asyncio.sleep(min(self.retry_seconds * 2**min(failures - 1, 5), 30))
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            self.error = f"{type(error).__name__}: {error}"
+        finally:
+            with self.lock:
+                self.desired, self.active_generation = False, None
+            self.state = "stopping"
+            try:
+                await asyncio.to_thread(self.store.intent, False, self.state, self.error)
+            except OSError as error:
+                self.error = f"Could not persist Stop: {error}"
+            self.event("stopped_intent", error=self.error)
+            self.done.set()
+            await asyncio.to_thread(self.writer.join, self.stop_seconds)
+            if self.writer.is_alive():
+                self.error = "Writer stop deadline exceeded; storage not declared flushed"
+                self.state = "failed"
+                with self.lock:
+                    self._abandoned = True
+                    if self._writer_finished:
+                        self.store.owner_lock.close()
+                return
+            self.state = "failed" if self.error else "stopped"
+            try:
+                await asyncio.to_thread(self.store.intent, False, self.state, self.error)
+                self.bundle = await asyncio.to_thread(self.store.finalize, self.accounting())
+            except Exception as error:
+                self.error = f"Finalization failure: {type(error).__name__}: {error}"
+                self.state = "failed"
+                try:
+                    await asyncio.to_thread(self.store.intent, False, self.state, self.error)
+                except OSError:
+                    pass
+
+    async def stop(self) -> Path | None:
+        async with self._lifecycle_lock:
+            with self.lock:
+                self.desired, self.active_generation = False, None
+            if self.task and self.state not in {"stopping", "stopped", "failed"}:
+                self.state = "stopping"
+                if self._owner_started:
+                    self.task.cancel()
+        if self.task:
+            await asyncio.shield(self.task)
+        return self.bundle
+
+    async def wait(self) -> Path | None:
+        if self.task:
+            await asyncio.shield(self.task)
+        return self.bundle
+
+    def accounting(self) -> dict:
+        with self.lock:
+            return {"received": dict(self.received), "accepted": dict(self.accepted),
+                    "rejected": dict(self.rejected), "queued_bytes": self.queued_bytes,
+                    "queued_batches": self.queue.qsize(), "written": dict(self.store.counts),
+                    "committed": dict(self.store.committed), "error": self.error,
+                    "state": self.state, "provenance": self.source.provenance,
+                    "high_water_batches": self.high_water_batches,
+                    "high_water_bytes": self.high_water_bytes,
+                    "stale_batches_fenced": self.stale_batches,
+                    "last_arrivals": dict(self.last_arrival),
+                    "last_commit_ns": self.store.last_commit_ns,
+                    "max_commit_latency_ns": self.store.max_commit_latency_ns,
+                    "gaps": list(self.gaps), "essential_events": self._event_count}
