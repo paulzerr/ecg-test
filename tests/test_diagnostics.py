@@ -64,6 +64,9 @@ class DiagnosticTests(unittest.IsolatedAsyncioTestCase):
             return real_open(path, *args, **kwargs)
         with patch.object(Path, "open", guarded_open):
             recorder = await diagnostics.capture(SyntheticSource(.1), self.output)
-        self.assertEqual(recorder.state, "failed")
-        self.assertIn("permission failure", recorder.error)
-        self.assertEqual(check_bundle(recorder.bundle)["acquisition_quality"], "FAIL")
+        self.assertEqual(recorder.state, "stopped")
+        self.assertIsNone(recorder.error)
+        trace = recorder.accounting()["diagnostics"]
+        self.assertIn("permission failure", trace["error"])
+        self.assertFalse(trace["complete"])
+        self.assertEqual(check_bundle(recorder.bundle)["acquisition_quality"], "PASS")

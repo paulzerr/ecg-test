@@ -55,6 +55,7 @@ class Recorder:
             self.store = await asyncio.to_thread(self.store_factory, self.output, self.source.label,
                                                  self.source.streams, logs=self.logs,
                                                  provenance=self.source.provenance)
+            self.source.trace = self.store.trace
             self.desired, self.state = True, "connecting"
             self._events = queue.Queue(maxsize=256)
             self.writer = threading.Thread(target=self._write, name="ecg-writer", daemon=True)
@@ -69,6 +70,11 @@ class Recorder:
         except queue.Full:
             self.error = "Essential event buffer exhausted"
         self._event_count += 1
+        self.diagnostic("event", event=record)
+
+    def diagnostic(self, kind: str, **fields: object) -> None:
+        if self.store.trace:
+            self.store.trace.emit(kind, **fields)
 
     def submit(self, batch: Batch, generation: int) -> None:
         """Synchronous callback entry; safe from a host callback thread."""
@@ -143,12 +149,9 @@ class Recorder:
                     self.store.file.close()
                 except OSError:
                     pass
-            if self.store.log:
-                try:
-                    self.store.log.close()
-                except OSError:
-                    pass
         finally:
+            if self.store.trace:
+                self.store.trace.close()
             with self.lock:
                 self._writer_finished = True
                 if self._abandoned:
@@ -324,4 +327,5 @@ class Recorder:
                     "durable_lag_seconds": {key: max(0, (time.monotonic_ns() - v["receipt_monotonic_ns"]) / 1e9)
                                             for key, v in durable["stream_boundaries"].items()},
                     "max_commit_latency_ns": self.store.max_commit_latency_ns,
-                    "gaps": list(self.gaps), "essential_events": self._event_count}
+                    "gaps": list(self.gaps), "essential_events": self._event_count,
+                    "diagnostics": self.store.trace.status() if self.store.trace else {"requested": False}}

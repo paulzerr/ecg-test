@@ -12,9 +12,9 @@ NOTIFY = "34800002-7185-4d5d-b431-630e7050e8f0"
 
 
 class GspStatusError(ValueError):
-    def __init__(self, status: int):
+    def __init__(self, status: int, code: int | None = None, path: str = ""):
         self.status = status
-        super().__init__(f"GSP status {status}")
+        super().__init__(f"GSP status {status}; command={code}, resource={path or 'HELLO'}")
 
 
 def hello(payload: bytes) -> dict:
@@ -80,8 +80,9 @@ class GspFrames:
 
 
 class GspLink:
-    def __init__(self, client, emit: Callable):
+    def __init__(self, client, emit: Callable, *, trace=None, capture_fixture: bool = False):
         self.client, self.emit = client, emit
+        self.trace, self.capture_fixture = trace, capture_fixture
         self.frames = GspFrames()
         self.responses: dict[int, asyncio.Future] = {}
         self.reference = 0
@@ -91,7 +92,9 @@ class GspLink:
 
     def notify(self, sender, raw: bytearray) -> None:
         packet = bytes(raw)
-        if len(self.wire_fixture) < 64:
+        if self.trace:
+            self.trace.emit("notification", source="gsp", raw=packet)
+        if self.capture_fixture and len(self.wire_fixture) < 64:
             self.wire_fixture.append({"hex": packet.hex(), "monotonic_ns": time.monotonic_ns(),
                                       "utc_ns": time.time_ns()})
         try:
@@ -118,8 +121,16 @@ class GspLink:
         future = asyncio.get_running_loop().create_future()
         self.responses[reference] = future
         try:
-            await self.client.write_gatt_char(COMMAND, bytes([code, reference]) + path.encode(), response=True)
+            packet = bytes([code, reference]) + path.encode()
+            if self.trace:
+                self.trace.emit("command", source="gsp", raw=packet, resource=path)
+            await self.client.write_gatt_char(COMMAND, packet, response=True)
             payload = await asyncio.wait_for(future, 5)
+        except asyncio.TimeoutError as error:
+            if self.trace:
+                self.trace.emit("command_timeout", source="gsp", code=code, resource=path,
+                                reference=reference, outcome="unknown")
+            raise RuntimeError(f"GSP command {code} {path}: reply timed out; device outcome unknown") from error
         finally:
             self.responses.pop(reference, None)
         if code != 0:
@@ -127,7 +138,7 @@ class GspLink:
                 raise ValueError("Missing GSP status")
             status = int.from_bytes(payload[:2], "little")
             if status != 200:
-                raise GspStatusError(status)
+                raise GspStatusError(status, code, path)
             payload = payload[2:]
         if code == 4:
             self.capabilities[path] = payload.hex()

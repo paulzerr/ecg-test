@@ -47,8 +47,9 @@ def settings(payload: bytes) -> dict[int, list[int]]:
 
 
 class PmdLink:
-    def __init__(self, client, emit):
+    def __init__(self, client, emit, *, trace=None):
         self.client, self.emit = client, emit
+        self.trace = trace
         self.pending = None
         self.lock = asyncio.Lock()
         self.failure = asyncio.get_running_loop().create_future()
@@ -56,6 +57,8 @@ class PmdLink:
 
     def control(self, sender, raw: bytearray) -> None:
         packet = bytes(raw)
+        if self.trace:
+            self.trace.emit("control_response", source="pmd", raw=packet)
         if self.pending and not self.pending[2].done():
             code, kind, future = self.pending
             if len(packet) < 5 or packet[:3] != bytes([0xf0, code, kind]):
@@ -67,6 +70,8 @@ class PmdLink:
 
     def notify(self, sender, raw: bytearray) -> None:
         try:
+            if self.trace:
+                self.trace.emit("notification", source="pmd", raw=bytes(raw))
             self.emit(decode(bytes(raw), self.streams))
         except Exception as error:
             if not self.failure.done():
@@ -77,7 +82,10 @@ class PmdLink:
             future = asyncio.get_running_loop().create_future()
             self.pending = (code, kind, future)
             try:
-                await self.client.write_gatt_char(CONTROL, bytes([code, kind]) + payload, response=True)
+                packet = bytes([code, kind]) + payload
+                if self.trace:
+                    self.trace.emit("command", source="pmd", raw=packet)
+                await self.client.write_gatt_char(CONTROL, packet, response=True)
                 return await asyncio.wait_for(future, 5)
             finally:
                 self.pending = None

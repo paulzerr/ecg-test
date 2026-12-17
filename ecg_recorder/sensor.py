@@ -52,6 +52,7 @@ class BleSource:
         self.motion_channels = motion_channels
         self.evidence_folder = evidence_folder
         self.last_wire_fixture: list[dict] = []
+        self.trace = None
         self.label = selection or sensor_family
         self.streams = {"ecg": Stream(512 if self.ecg_rate == "max" else self.ecg_rate, "int32le" if sensor_family == "movesense" else "int24le",
                                        "ADC counts" if sensor_family == "movesense" else "uV")}
@@ -98,7 +99,8 @@ class BleSource:
                 if not client.is_connected:
                     raise ConnectionError("Bluetooth link disconnected during connection")
                 if self.sensor_family == "movesense":
-                    link = movesense.GspLink(client, emit)
+                    link = movesense.GspLink(client, emit, trace=self.trace,
+                                             capture_fixture=self.evidence_folder is not None)
                     if self.evidence_folder:
                         self.evidence_folder.mkdir(parents=True, exist_ok=True)
                         descriptor = next(d for d in client.services.get_characteristic(movesense.NOTIFY).descriptors
@@ -112,7 +114,7 @@ class BleSource:
                     identity, streams, subscriptions = await movesense.prepare(link, self.ecg_rate, self.motion_rate,
                                                                               self.motion_channels)
                 else:
-                    link = polar.PmdLink(client, emit)
+                    link = polar.PmdLink(client, emit, trace=self.trace)
                     await client.start_notify(polar.CONTROL, link.control)
                     capabilities, subscriptions = await link.prepare(self.ecg_rate, self.motion_rate)
                     streams = link.streams

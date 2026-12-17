@@ -66,6 +66,13 @@ on each stream/generation. The last durable sample boundary comes from progress;
 gap detection time is not measurement time. Events are never used to assign an
 unproven missing-sample count.
 
+Optional `debug.jsonl` is produced by a separate diagnostic writer. Its queue is
+bounded to 1024 records / 4 MiB and the file to 256 MiB. Full queues omit optional
+records; logging errors disable that sink. Accounting retains written/omitted/
+unwritten totals and the error. Neither condition rejects measurement data.
+Raw GSP/PMD commands and notifications are traced only when diagnostics is enabled;
+normal acquisition does not construct per-notification hex logs.
+
 A POSIX `.writer.lock` prevents explicit recovery/finalization from racing an
 active writer. The lock is released by process death and excluded from delivery.
 

@@ -165,3 +165,40 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         source._locate = AsyncMock(side_effect=BleakDBusError('org.bluez.Error.Failed', ['adapter vanished']))
         with self.assertRaisesRegex(ConnectionError, 'adapter vanished'):
             await source.run(lambda _: None, AsyncMock())
+
+    async def test_optional_trace_pressure_does_not_reject_samples(self):
+        from ecg_recorder.trace import DiagnosticLog
+        original = DiagnosticLog._write
+        entered, release = threading.Event(), threading.Event()
+        def blocked(sink):
+            entered.set(); release.wait(3); original(sink)
+        source = ControlledSource()
+        with patch.object(DiagnosticLog, '_write', blocked):
+            recorder = await Recorder(source, self.output, logs=True,
+                store_factory=lambda *a, **k: Store(*a, commit_seconds=.02, **k)).start()
+            try:
+                await source.connected.get()
+                await until(entered.is_set)
+                for index in range(3000):
+                    recorder.diagnostic('detail', index=index)
+                source.send('ecg'); source.send('acc')
+                await until(lambda: recorder.state == 'recording')
+                self.assertIsNone(recorder.error)
+                self.assertFalse(recorder.rejected)
+                self.assertGreater(recorder.accounting()['diagnostics']['omitted_records'], 0)
+            finally:
+                release.set(); await recorder.stop()
+        self.assertEqual(recorder.store.snapshot()['counts'], {'ecg': 16, 'acc': 8})
+
+    async def test_diagnostic_disk_budget_and_large_records_are_bounded(self):
+        from ecg_recorder.trace import DiagnosticLog
+        sink = DiagnosticLog(self.output/'limited.jsonl', limit_bytes=64, queue_bytes=4096)
+        try:
+            sink.emit('too_large', nested={'raw': b'x'*5000})
+            self.assertEqual(sink.status()['omitted_records'], 1)
+            sink.emit('fits_queue', raw=b'hello')
+            await until(lambda: sink.status()['error'] is not None)
+            self.assertIn('size limit', sink.status()['error'])
+            self.assertFalse(sink.status()['complete'])
+        finally:
+            sink.close()

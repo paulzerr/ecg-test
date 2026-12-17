@@ -18,6 +18,7 @@ import zipfile
 import zlib
 
 from .model import Batch, Stream
+from .trace import DiagnosticLog
 
 MAGIC = b"ECGBAT1\n"
 _PROCESS_PID = os.getpid()
@@ -106,7 +107,7 @@ class Store:
         self.oldest_uncommitted_ns = 0
         self.last_sync = time.monotonic()
         self.boundaries = {}
-        self.log = None
+        self.trace = DiagnosticLog(self.path / "debug.jsonl") if logs else None
         self.events = None
         self.intent(True, "connecting")
 
@@ -159,10 +160,8 @@ class Store:
                                          "segment_id": header["segment_id"]}
         with self._snapshot_lock:
             self._written = dict(self.counts)
-        if self.metadata["logs"]:
-            if self.log is None:
-                self.log = (self.path / "debug.jsonl").open("a", buffering=65536)
-            self.log.write(json.dumps(header) + "\n")
+        if self.trace:
+            self.trace.emit("native_batch", **header)
         if time.monotonic() - self.last_sync >= self.commit_seconds:
             self.commit()
 
@@ -171,7 +170,7 @@ class Store:
             self.file.flush()
             os.fsync(self.file.fileno())
             self.prefixes[Path(self.file.name).name] = self.file.tell()
-        for trace in (self.log, self.events):
+        for trace in (self.events,):
             if trace and not trace.closed:
                 trace.flush()
                 os.fsync(trace.fileno())
@@ -208,8 +207,8 @@ class Store:
             if self.file:
                 self.file.close()
                 self.file = None
-            if self.log:
-                self.log.close()
+            if self.trace:
+                self.trace.close()
 
     def finalize(self, accounting: dict) -> Path:
         from .checker import check_session
