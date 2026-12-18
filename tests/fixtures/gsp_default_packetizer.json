@@ -1,0 +1,189 @@
+{
+  "scope": "Distributed compiled packetizer -> SDK decoder; SBEM and Whiteboard I/O stubbed, no physical evidence",
+  "compiled_entry": "0x27af2",
+  "results": [
+    {
+      "channels": [
+        "ecg"
+      ],
+      "count_each": 16,
+      "body_bytes": 68,
+      "notification_lengths": [
+        70
+      ],
+      "packet_kinds": [
+        2
+      ],
+      "packets_hex": [
+        "021187d61200f8fffffff9fffffffafffffffbfffffffcfffffffdfffffffeffffffffffffff0000000001000000020000000300000004000000050000000600000007000000"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "ecg": "af35e0ba066394d02deb8a48429bbc9588892c98a56b94497686bf891d442f0e"
+      }
+    },
+    {
+      "channels": [
+        "acc"
+      ],
+      "count_each": 1,
+      "body_bytes": 16,
+      "notification_lengths": [
+        18
+      ],
+      "packet_kinds": [
+        2
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "669af96d3868a4bb3db2674fd08496325071d1648b098742832e1705b9d1f791"
+      }
+    },
+    {
+      "channels": [
+        "acc"
+      ],
+      "count_each": 2,
+      "body_bytes": 28,
+      "notification_lengths": [
+        30
+      ],
+      "packet_kinds": [
+        2
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f0300803f0400803f0500803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "0818d92120c7a146f0ef21b0a91e7869ac7151c80a28fac265fc4255dcf82a18"
+      }
+    },
+    {
+      "channels": [
+        "acc"
+      ],
+      "count_each": 4,
+      "body_bytes": 52,
+      "notification_lengths": [
+        54
+      ],
+      "packet_kinds": [
+        2
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f0300803f0400803f0500803f0600803f0700803f0800803f0900803f0a00803f0b00803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "cdd356a8fac5bcf8f5321995a5b7a30c3b91400351566241ee9610a245761f0d"
+      }
+    },
+    {
+      "channels": [
+        "acc"
+      ],
+      "count_each": 8,
+      "body_bytes": 100,
+      "notification_lengths": [
+        102
+      ],
+      "packet_kinds": [
+        2
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f0300803f0400803f0500803f0600803f0700803f0800803f0900803f0a00803f0b00803f0c00803f0d00803f0e00803f0f00803f1000803f1100803f1200803f1300803f1400803f1500803f1600803f1700803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "c5dd2001df3d533166caf7740b2363dd2fe1a5a7729208ac114e9a8369f4281b"
+      }
+    },
+    {
+      "channels": [
+        "acc",
+        "gyro"
+      ],
+      "count_each": 4,
+      "body_bytes": 100,
+      "notification_lengths": [
+        102
+      ],
+      "packet_kinds": [
+        2
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f0300803f0400803f0500803f0600803f0700803f0800803f0900803f0a00803f0b00803f000000803512c07f6600803f6700803f6800803f6900803f6a00803f6b00803f6c00803f6d00803f6e00803f6f00803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "cdd356a8fac5bcf8f5321995a5b7a30c3b91400351566241ee9610a245761f0d",
+        "gyro": "0f5ae0161b23b20afc5270c0f4a3366e901a291814e8697784245881ac85ca8d"
+      }
+    },
+    {
+      "channels": [
+        "acc",
+        "gyro"
+      ],
+      "count_each": 8,
+      "body_bytes": 196,
+      "notification_lengths": [
+        152,
+        48
+      ],
+      "packet_kinds": [
+        2,
+        3
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f0300803f0400803f0500803f0600803f0700803f0800803f0900803f0a00803f0b00803f0c00803f0d00803f0e00803f0f00803f1000803f1100803f1200803f1300803f1400803f1500803f1600803f1700803f000000803512c07f6600803f6700803f6800803f6900803f6a00803f6b00803f6c00803f6d00803f6e00803f6f00803f7000",
+        "0311803f7100803f7200803f7300803f7400803f7500803f7600803f7700803f7800803f7900803f7a00803f7b00803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "c5dd2001df3d533166caf7740b2363dd2fe1a5a7729208ac114e9a8369f4281b",
+        "gyro": "ee8d0c71f93882dc73279f197d4cbf690b763bb976717964db90e51a98b57b8f"
+      }
+    },
+    {
+      "channels": [
+        "acc",
+        "gyro",
+        "magn"
+      ],
+      "count_each": 8,
+      "body_bytes": 292,
+      "notification_lengths": [
+        152,
+        144
+      ],
+      "packet_kinds": [
+        2,
+        3
+      ],
+      "packets_hex": [
+        "021187d61200000000803412c07f0200803f0300803f0400803f0500803f0600803f0700803f0800803f0900803f0a00803f0b00803f0c00803f0d00803f0e00803f0f00803f1000803f1100803f1200803f1300803f1400803f1500803f1600803f1700803f000000803512c07f6600803f6700803f6800803f6900803f6a00803f6b00803f6c00803f6d00803f6e00803f6f00803f7000",
+        "0311803f7100803f7200803f7300803f7400803f7500803f7600803f7700803f7800803f7900803f7a00803f7b00803f000000803612c07fca00803fcb00803fcc00803fcd00803fce00803fcf00803fd000803fd100803fd200803fd300803fd400803fd500803fd600803fd700803fd800803fd900803fda00803fdb00803fdc00803fdd00803fde00803fdf00803f"
+      ],
+      "expected_timestamp": 1234567,
+      "all_native_bytes_and_anchors_match": true,
+      "native_hashes": {
+        "acc": "c5dd2001df3d533166caf7740b2363dd2fe1a5a7729208ac114e9a8369f4281b",
+        "gyro": "ee8d0c71f93882dc73279f197d4cbf690b763bb976717964db90e51a98b57b8f",
+        "magn": "a821b2a07cb71395790130697703cbc7392dd65e57fc75bbbc078abd21ccd1d2"
+      }
+    }
+  ],
+  "application_sha256": "f68ca23bd58f3f82e4ee85224751b863222f9bcbd58d3784d5586c9ffbbcc361"
+}

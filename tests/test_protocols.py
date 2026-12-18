@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -144,3 +145,21 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((streams["ecg"].rate, streams["acc"].rate), (512, 104))
         self.assertEqual(subscriptions, [("/Meas/ECG/512", ("ecg",), 16),
                                          ("/Meas/Acc/104", ("acc",), 8)])
+
+
+class CompiledFirmwarePacketTests(unittest.TestCase):
+    def test_distributed_packetizer_outputs_match_native_bytes(self):
+        fixture = json.loads((Path(__file__).parent / "fixtures/gsp_default_packetizer.json").read_text())
+        for case in fixture['results']:
+            with self.subTest(channels=case['channels'], count=case['count_each']):
+                decoder = GspFrames()
+                decoder.profiles[17] = (tuple(case['channels']), case['count_each'])
+                batches = []
+                for raw in case['packets_hex']:
+                    batches.extend(decoder.feed(bytes.fromhex(raw)))
+                self.assertEqual(len(batches), len(case['channels']))
+                self.assertFalse(decoder.pending)
+                for batch in batches:
+                    self.assertEqual(batch.count, case['count_each'])
+                    self.assertEqual(batch.device_timestamp, case['expected_timestamp'])
+                    self.assertEqual(hashlib.sha256(batch.data).hexdigest(), case['native_hashes'][batch.stream])
