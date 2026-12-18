@@ -95,7 +95,7 @@ public:
         {
             const double *row = data.data () + i * rows;
             for (int c = 0; c < rows; ++c)
-                if (!std::isfinite (row[c])) return 13;
+                if ((c < 1 || c > 3) && !std::isfinite (row[c])) return 13;
             for (int c : integers)
                 if (row[c] < 0 || row[c] > 9007199254740991.0 ||
                     std::floor (row[c]) != row[c]) return 13;
@@ -126,7 +126,8 @@ public:
                     std::memcpy (&decoded, &raw, 4);
                     value = decoded;
                 }
-                if (row[1 + axis] != value) return 13;
+                if (row[1 + axis] != value &&
+                    !(std::isnan (row[1 + axis]) && std::isnan (value))) return 13;
             }
         }
         // Validate the entire batch before admitting any of its frames.

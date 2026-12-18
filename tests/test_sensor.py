@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 
 from ecg_recorder import movesense, polar
 from ecg_recorder.recorder import Recorder
@@ -88,6 +89,22 @@ class SensorTests(unittest.IsolatedAsyncioTestCase):
     def connect(self, address, disconnected_callback, **kwargs):
         self.client.callback = disconnected_callback
         return self.client
+
+    async def test_discovered_device_is_reused_without_an_implicit_second_scan(self):
+        device = SimpleNamespace(address="test", name="Movesense ABC123")
+        source = BleSource("ABC123", sensor_family="movesense", motion_channels=("acc",), remember=False)
+        targets = []
+        def connect(target, **kwargs):
+            targets.append(target)
+            return self.connect(target, **kwargs)
+        with patch("ecg_recorder.sensor.BleakScanner.discover", AsyncMock(return_value=[device])), \
+                patch("ecg_recorder.sensor.BleakClient", connect):
+            task = asyncio.create_task(source.run(lambda _: None, self.ready))
+            await asyncio.wait_for(self.client.started.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(targets, [device])
 
     async def test_internal_retry_disconnect_does_not_end_successful_connection(self):
         for family in ("movesense", "polar"):

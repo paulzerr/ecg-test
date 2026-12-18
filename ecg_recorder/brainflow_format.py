@@ -33,8 +33,6 @@ def encode_batch(batch: Batch, sample_index: int, batch_index: int, generation: 
     axes = 1 if batch.stream == "ecg" else 3
     raw = struct.unpack(f"<{batch.count * axes}I", batch.data)
     values = struct.unpack(f"<{batch.count * axes}{'i' if axes == 1 else 'f'}", batch.data)
-    if not all(math.isfinite(value) for value in values):
-        raise ValueError("Non-finite Movesense sample")
     rows = []
     for offset in range(batch.count):
         start = offset * axes
@@ -51,7 +49,8 @@ def parse_row(line: str) -> list[float]:
     if not line.endswith("\n"):
         raise ValueError("Partial final file row")
     row = [float(value) for value in line.split()]
-    if len(row) != len(COLUMNS) or not all(math.isfinite(value) for value in row):
+    if len(row) != len(COLUMNS) or not all(math.isfinite(value) for i, value in enumerate(row)
+                                         if i not in (1, 2, 3)):
         raise ValueError("Invalid BrainFlow file row")
     for index in [0, *range(4, 17)]:
         if not 0 <= row[index] < 2**53 or int(row[index]) != row[index]:
@@ -84,7 +83,8 @@ def file_batches(path: Path, stream: str):
                 words = [int(value) for value in row[4:4 + axes]]
                 payload = struct.pack(f"<{axes}I", *words)
                 values = struct.unpack(f"<{axes}{'i' if axes == 1 else 'f'}", payload)
-                if not all(math.isfinite(value) and abs(row[1 + axis] - value) <= 0.000000501
+                if not all(row[1 + axis] == value or (math.isnan(row[1 + axis]) and math.isnan(value))
+                           or (math.isfinite(value) and abs(row[1 + axis] - value) <= 0.000000501)
                            for axis, value in enumerate(values)):
                     raise ValueError("Signal column differs from original native word")
                 if axes == 1 and (row[2:4] != [0, 0] or row[5:7] != [0, 0]):
@@ -129,16 +129,27 @@ def check_brainflow_session(path: Path) -> dict:
     streams = {}
     for key, settings in metadata["streams"].items():
         samples = batches = 0
-        digest, events = hashlib.sha256(), Counter()
+        digest = hashlib.sha256()
+        events = Counter(dict.fromkeys(("segments", "device_clock_wraps", "device_anchor_irregularities",
+            "host_monotonic_reversals", "host_wall_clock_steps_over_5ms", "clock_comparisons",
+            "clock_or_delivery_disagreements"), 0))
+        clock_window, clock_examples = None, []
+        max_clock_difference_ms = 0.0
         previous = first = last = None
         delta_min = delta_max = None
         max_residual = 0.0
+        max_phase_error = segment_elapsed_ms = 0.0
+        segment_clock_valid = True
+        nonfinite = 0
         segment_rates = []
         error = None
         try:
             for batch, index, number, generation in file_batches(path / f"{key}.tsv", key):
                 batch.validate({key: Stream(**settings)})
                 digest.update(fingerprint(batch, index, number, generation))
+                if key == "acc":
+                    nonfinite += sum(not math.isfinite(value) for value in
+                                     struct.unpack(f"<{batch.count * 3}f", batch.data))
                 current = (batch, index, generation)
                 if previous is not None and previous[2] == generation:
                     old = previous[0]
@@ -146,6 +157,10 @@ def check_brainflow_session(path: Path) -> dict:
                     if old.device_timestamp > 0xf0000000 and batch.device_timestamp < 0x0fffffff:
                         delta += 2**32
                         events["device_clock_wraps"] += 1
+                    segment_elapsed_ms += delta
+                    segment_clock_valid &= delta > 0
+                    max_phase_error = max(max_phase_error, abs(segment_elapsed_ms -
+                        (index - first[1]) * 1000 / settings["rate"]))
                     expected = old.count * 1000 / settings["rate"]
                     delta_min = delta if delta_min is None else min(delta_min, delta)
                     delta_max = delta if delta_max is None else max(delta_max, delta)
@@ -157,33 +172,58 @@ def check_brainflow_session(path: Path) -> dict:
                     if abs((batch.utc_ns - old.utc_ns) - (batch.monotonic_ns - old.monotonic_ns)) > 5_000_000:
                         events["host_wall_clock_steps_over_5ms"] += 1
                 else:
-                    if first and last and last[0].device_timestamp > first[0].device_timestamp:
-                        segment_rates.append((last[1] - first[1]) * 1000 /
-                                             (last[0].device_timestamp - first[0].device_timestamp))
+                    if first and last and segment_clock_valid and segment_elapsed_ms > 0:
+                        segment_rates.append((last[1] - first[1]) * 1000 / segment_elapsed_ms)
                     first = current
+                    segment_elapsed_ms, segment_clock_valid = 0.0, True
                     events["segments"] += 1
                 previous = last = current
+                # Same 10-second host/device elapsed-clock check as the native
+                # recorder. It flags clock/delivery disagreement, not proven loss.
+                if metadata.get("provenance") == "PHYSICAL":
+                    if (clock_window is None or clock_window[2] != generation
+                            or batch.device_timestamp <= clock_window[0].device_timestamp
+                            or batch.monotonic_ns <= clock_window[0].monotonic_ns):
+                        clock_window = current
+                    elif batch.monotonic_ns - clock_window[0].monotonic_ns >= 10_000_000_000:
+                        host_ms = (batch.monotonic_ns - clock_window[0].monotonic_ns) / 1e6
+                        device_ms = batch.device_timestamp - clock_window[0].device_timestamp
+                        difference = device_ms - host_ms
+                        events["clock_comparisons"] += 1
+                        max_clock_difference_ms = max(max_clock_difference_ms, abs(difference))
+                        if abs(difference) > max(500, host_ms * .02):
+                            events["clock_or_delivery_disagreements"] += 1
+                            if len(clock_examples) < 100:
+                                clock_examples.append({"sample_index": index, "generation": generation,
+                                    "host_ms": host_ms, "device_ms": device_ms, "difference_ms": difference})
+                        clock_window = current
                 samples += batch.count
                 batches += 1
         except (OSError, ValueError, KeyError, struct.error) as failure:
             error = str(failure)
-        if first and last and last[0].device_timestamp > first[0].device_timestamp:
-            segment_rates.append((last[1] - first[1]) * 1000 /
-                                 (last[0].device_timestamp - first[0].device_timestamp))
+        if first and last and segment_clock_valid and segment_elapsed_ms > 0:
+            segment_rates.append((last[1] - first[1]) * 1000 / segment_elapsed_ms)
         expected = completion["accepted"].get(key) if completion else None
         observed = {"samples": samples, "batches": batches, "sha256": digest.hexdigest()}
         equal = completion is not None and observed == expected and not error
         native = (completion.get("native") or {}) if completion else {}
         native_count = native.get("samples", [None, None])[PRESETS[key]]
+        native_batches = native.get("batches", [None, None])[PRESETS[key]]
         received = completion.get("received", {}).get(key, 0) if completion else None
         rejected = completion.get("rejected", {}).get(key, 0) if completion else None
-        reconciled = equal and native_count == samples and received == samples and rejected == 0
+        forwarded = completion.get("forwarded", {}).get(key, 0) if completion else None
+        reconciled = (equal and native_count == samples and native_batches == batches
+                      and received == samples and forwarded == samples and rejected == 0)
         streams[key] = {**observed, "file_integrity": "FAIL" if error else "PASS",
                         "driver_to_file": ("PASS" if reconciled else "FAIL") if completion else "UNKNOWN",
-                        "expected": expected, "native_samples": native_count, "error": error,
+                        "expected": expected, "native_samples": native_count, "native_batches": native_batches,
+                        "error": error, "nonfinite_scalar_values": nonfinite,
                         "timing": {**events, "batch_delta_ms_min": delta_min, "batch_delta_ms_max": delta_max,
                                    "max_nominal_batch_residual_ms": max_residual,
-                                   "segment_observed_rates_hz": segment_rates},
+                                   "max_nominal_cumulative_phase_error_ms": max_phase_error,
+                                   "segment_observed_rates_hz": segment_rates,
+                                   "max_host_device_window_difference_ms": max_clock_difference_ms,
+                                   "clock_disagreement_examples": clock_examples},
                         "upstream_sample_loss": "UNKNOWN"}
     passed = bool(streams) and all(value["driver_to_file"] == "PASS" and value["samples"] > 0
                                    for value in streams.values())

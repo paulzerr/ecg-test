@@ -95,35 +95,36 @@ class MovesenseSession:
         params = BrainFlowInputParams()
         params.other_info = self.metadata["session_id"]
         self.board = BoardShim(BOARD_ID, params)
-        try:
-            self.board.prepare_session()
-            if json.loads(self.board.config_board("status"))["contract"] != 1:
-                raise RuntimeError("Incompatible native batch contract")
-            self.board.config_board(json.dumps({"ecg_rate": self.ecg_rate, "acc_rate": self.acc_rate or 104}))
-            for key in self.streams:
-                self.board.add_streamer(f"file://{self.path / (key + '.tsv')}:w", PRESETS[key])
-            self.board.start_stream(max(1024, self.ecg_rate * 30, (self.acc_rate or 0) * 30))
-        except BaseException:
-            if self.board.is_prepared():
-                self.board.release_session()
-            if self.trace:
-                self.trace.close()
+        self.board.prepare_session()
+        if json.loads(self.board.config_board("status"))["contract"] != 1:
+            raise RuntimeError("Incompatible native batch contract")
+        self.board.config_board(json.dumps({"ecg_rate": self.ecg_rate, "acc_rate": self.acc_rate or 104}))
+        for key in self.streams:
+            self.board.add_streamer(f"file://{self.path / (key + '.tsv')}:w", PRESETS[key])
+        self.board.start_stream(max(1024, self.ecg_rate * 30, (self.acc_rate or 0) * 30))
+
+    def _close_opening(self) -> None:
+        if self.board is not None and self.board.is_prepared():
+            self.board.release_session()
+        if self.trace:
+            self.trace.close()
+        if self._owner_lock:
             self._owner_lock.close()
-            raise
 
     async def start(self) -> "MovesenseSession":
         async with self._lifecycle:
             if self.task:
                 return self
+            self.state, self.error = "connecting", None
             opening = asyncio.create_task(asyncio.to_thread(self._open))
             try:
                 await asyncio.shield(opening)
-            except asyncio.CancelledError:
-                await opening
-                await asyncio.to_thread(self.board.release_session)
-                if self.trace:
-                    self.trace.close()
-                self._owner_lock.close()
+            except BaseException as error:
+                self.state, self.error = "failed", f"Opening failed: {type(error).__name__}: {error}"
+                try:
+                    await opening
+                finally:
+                    await asyncio.to_thread(self._close_opening)
                 raise
             self.desired, self.state = True, "connecting"
             self.writer = threading.Thread(target=self._write, name="movesense-brainflow", daemon=True)

@@ -46,7 +46,7 @@ async def record(sensor: str | None, seconds: float | None = None, *,
         await session.stop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
-    if session.path is None:
+    if session.task is None:
         raise failure or RuntimeError("Recording could not be opened")
     result = await session.check()
     print(json.dumps({"session": str(session.path), "assessment": result}, indent=2))

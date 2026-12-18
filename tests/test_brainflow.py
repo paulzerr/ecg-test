@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from ecg_recorder.brainflow_format import (check_brainflow_session, encode_batch,
                                          file_batches, visible_boundary)
@@ -114,6 +115,18 @@ class BrainFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["driver_to_file"], "PASS", result)
         self.assertEqual(result["streams"]["ecg"]["samples"], 16000)
 
+    async def test_signed_zero_infinities_and_nan_payloads_preserved(self):
+        def transform(batch, number):
+            if batch.stream == "acc" and number == 0:
+                words = [0x80000000, 0x7f800000, 0xff800000, 0x7fc01234, 0xffc05432, 0]
+                return replace(batch, data=struct.pack("<6I", *words) + batch.data[24:])
+            return batch
+        source, session, result = await self.capture(transform=transform)
+        self.assertEqual(result["driver_to_file"], "PASS", result)
+        first = next(file_batches(session.path / "acc.tsv", "acc"))[0]
+        self.assertEqual(first.data, source.originals["acc"][0].data)
+        self.assertEqual(result["streams"]["acc"]["nonfinite_scalar_values"], 4)
+
     async def test_reconnect_keeps_sequence_and_fences_old_callbacks(self):
         source = FixtureSource(disconnect=True)
         session = await self.start_session(source, retry_seconds=.01)
@@ -145,6 +158,16 @@ class BrainFlowTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(session.stop(), session.stop()), 2)
         self.assertEqual(await session.stop(), session.path)
         self.assertFalse(session.writer.is_alive())
+        self.assertEqual(session.state, "failed")
+
+    async def test_opening_failure_releases_owner_without_starting_acquisition(self):
+        source = FixtureSource()
+        session = MovesenseSession(output=Path(self.folder.name), source=source)
+        with patch("ecg_recorder.brainflow_session.atomic_json", side_effect=OSError("test disk full")):
+            with self.assertRaisesRegex(OSError, "test disk full"):
+                await session.start()
+        self.assertTrue(session._owner_lock.closed)
+        self.assertEqual(source.connections, 0)
         self.assertEqual(session.state, "failed")
 
     async def test_complete_batch_tail_loss_detected_by_independent_totals(self):
@@ -236,6 +259,23 @@ class BrainFlowTests(unittest.IsolatedAsyncioTestCase):
         await session.stop()
         self.assertEqual((await session.check())["driver_to_file"], "PASS")
         self.assertGreater(session.high_water, 1)
+
+    async def test_regular_device_anchors_do_not_hide_delivery_clock_disagreement(self):
+        mono, utc = time.monotonic_ns(), time.time_ns()
+        def transform(batch, number):
+            # Regular device anchors; 0.5 seconds of host time per batch.
+            elapsed = (number - 64) * 500_000_000
+            return replace(batch, monotonic_ns=mono + elapsed, utc_ns=utc + elapsed)
+        source = FixtureSource(transform=transform)
+        source.provenance = "PHYSICAL"  # Deliberately enable the physical clock policy in this fixture.
+        session = await self.start_session(source)
+        await session.wait_ready(4)
+        await session.stop()
+        result = await session.check()
+        self.assertEqual(result["driver_to_file"], "PASS")
+        timing = result["streams"]["ecg"]["timing"]
+        self.assertEqual(timing["device_anchor_irregularities"], 0)
+        self.assertGreater(timing["clock_or_delivery_disagreements"], 0)
 
     async def test_blocked_writer_stop_deadline_does_not_claim_closed_file(self):
         session = await self.start_session(stop_seconds=.05)

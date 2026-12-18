@@ -66,7 +66,8 @@ is not assumed. Acceleration signal values are m/s². Additional unsigned intege
 columns retain every original int32/float32 bit, so the text writer's six-decimal
 formatting does not lose the native measurements. Use `file_batches()` to recover
 the exact original bytes; ordinary signal columns alone can have decimal rounding.
-Non-finite motion values are rejected visibly rather than silently altered.
+Signed zero, infinities and original NaN payload bits are retained in the raw
+words; non-finite scalar values are counted in the assessment.
 
 Device milliseconds anchor the **first sample of a batch**. There is no device
 sample counter in this GSP payload: sample/batch indices are explicitly assigned
@@ -102,7 +103,9 @@ exact crash-loss bound. A writer that exceeds its Stop deadline is not declared
 closed or safe to check. Normal and diagnostic recording use the same data path.
 
 Timing results include device interval ranges, nominal-rate residuals and observed
-rates by connection segment. Timestamp anomalies do not establish an exact number
+rates by connection segment. Physical recordings also compare device elapsed time
+with the independent host monotonic clock in 10-second windows, using the same
+policy as the direct-native checker. Timestamp anomalies do not establish an exact number
 of missing sensor conversions. Matching hashes establish retention from decoded
 host batches to file, not loss-free operation inside the device or radio.
 
@@ -118,3 +121,8 @@ native words/clocks, fragment decoding, reconnects, stale callbacks, missing
 streams, Stop races, overload, corrupted/truncated files, missing final accounting
 and a forced process-local file-size failure. These do not replace physical or
 overnight qualification.
+
+A 30-second replay at the original arrival pace produced 4.30 MB of text at
+ECG512 + ACC104 (15,360 ECG samples and 3,008 acceleration vectors), approximately
+0.52 GB/hour at that profile. This includes redundant per-frame timing/raw-word
+columns. It is an extrapolation from that replay, not an overnight measurement.

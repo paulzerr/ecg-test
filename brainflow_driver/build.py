@@ -83,7 +83,9 @@ def main() -> None:
     import brainflow
     destination = Path(brainflow.__file__).parent / "lib/libBoardController.so"
     library = source / "compiled/libBoardController.so"
-    shutil.copy2(library, destination)
+    temporary = destination.with_suffix(".so.partial")
+    shutil.copy2(library, temporary)
+    temporary.replace(destination)
     (destination.parent / "movesense-build.json").write_text(json.dumps({
         "upstream_commit": COMMIT, "brainflow": VERSION, "board_id": 1001,
         "driver_sha256": hashlib.sha256(header.read_bytes()).hexdigest(),
