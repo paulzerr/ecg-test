@@ -1,6 +1,7 @@
 __pycache__/
 *.egg-info/
 .venv/
+.brainflow-build/
 recordings/
 core
 core.*

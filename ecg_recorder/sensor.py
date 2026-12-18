@@ -20,9 +20,10 @@ def family(name: str) -> str | None:
     return None
 
 
-async def discover(seconds: float = 5) -> list[dict]:
+async def discover(seconds: float = 5, *, include_devices: bool = False) -> list[dict]:
     devices = await BleakScanner.discover(timeout=seconds)
-    return [{"address": device.address, "name": device.name, "family": family(device.name or "")}
+    return [{"address": device.address, "name": device.name, "family": family(device.name or ""),
+             **({"device": device} if include_devices else {})}
             for device in devices if family(device.name or "")]
 
 
@@ -33,7 +34,7 @@ class BleSource:
                  ecg_rate: int | str | None = None, motion_rate: int | str | None = "default",
                  settings_path: Path | None = None, remember: bool = True,
                  motion_channels: tuple[str, ...] = ("acc", "gyro", "magn"),
-                 evidence_folder: Path | None = None):
+                 evidence_folder: Path | None = None, scan_seconds: float = 5):
         saved = read_settings(settings_path).get("sensor", {}) if settings_path else {}
         if not isinstance(saved, dict):
             saved = {}
@@ -51,6 +52,7 @@ class BleSource:
             raise ValueError("Invalid motion channel selection")
         self.motion_channels = motion_channels
         self.evidence_folder = evidence_folder
+        self.scan_seconds, self._device = scan_seconds, None
         self.last_wire_fixture: list[dict] = []
         self.trace = None
         self.label = selection or sensor_family
@@ -71,7 +73,7 @@ class BleSource:
                 and saved.get("address") and saved.get("serial")):
             self._used_cached = True
             return saved["address"], saved["serial"]
-        devices = await discover()
+        devices = await discover(self.scan_seconds, include_devices=True)
         for device in devices:
             if (device["family"] != self.sensor_family
                     and (self.requested_family is not None or not self.selection)):
@@ -86,6 +88,7 @@ class BleSource:
                     self.ecg_rate = 512 if self.sensor_family == "movesense" else 130
                 if self.requested_motion_rate == "default":
                     self.motion_rate = 52 if self.sensor_family == "movesense" else 25
+            self._device = device.get("device")
             return device["address"], self.pinned or device["name"].split()[-1]
         raise ConnectionError("Selected compatible sensor not found")
 
@@ -93,7 +96,8 @@ class BleSource:
         disconnected = asyncio.Event()
         try:
             address, expected = await self._locate()
-            async with BleakClient(address, disconnected_callback=lambda _: disconnected.set(), timeout=10) as client:
+            target = self._device if self._device is not None and self._device.address == address else address
+            async with BleakClient(target, disconnected_callback=lambda _: disconnected.set(), timeout=10) as client:
                 # Bleak can report a failed internal connect attempt before succeeding.
                 disconnected.clear()
                 if not client.is_connected:
@@ -183,4 +187,5 @@ class BleSource:
                     # The connection context also disposes partially started subscriptions.
         except (BleakError, OSError, asyncio.TimeoutError) as error:
             self.address = None  # Rediscovery is still pinned to the same serial.
+            self._device = None
             raise ConnectionError(str(error)) from error

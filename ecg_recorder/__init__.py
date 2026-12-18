@@ -2,5 +2,6 @@
 
 from .model import Batch, Stream
 from .recorder import Recorder
+from .brainflow_session import MovesenseSession
 
-__all__ = ["Batch", "Stream", "Recorder"]
+__all__ = ["Batch", "Stream", "Recorder", "MovesenseSession"]

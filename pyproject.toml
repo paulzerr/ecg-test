@@ -9,8 +9,12 @@ description = "Native ECG and chest-motion recorder with independent integrity c
 requires-python = ">=3.11"
 dependencies = ["bleak==3.1.0", "dbus-fast==5.2.0; sys_platform == 'linux'"]
 
+[project.optional-dependencies]
+brainflow = ["brainflow==5.24.0"]
+
 [project.scripts]
 ecg-record = "ecg_recorder.cli:main"
+movesense-record = "ecg_recorder.brainflow_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["ecg_recorder*"]

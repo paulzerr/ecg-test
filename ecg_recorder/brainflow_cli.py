@@ -1,0 +1,82 @@
+"""Record Movesense ECG + acceleration directly through BrainFlow.
+
+    python -m examples.record_movesense_brainflow --sensor 234130000644 --seconds 60
+"""
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+import signal
+import time
+
+from ecg_recorder.brainflow_session import MovesenseSession
+from ecg_recorder.brainflow_format import check_brainflow_session
+
+
+async def record(sensor: str | None, seconds: float | None = None, *,
+                 ecg_rate: int = 512, acc_rate: int | None = 104,
+                 output: Path = Path("recordings"), diagnostics: bool = False) -> Path:
+    if seconds is not None and seconds <= 0:
+        raise ValueError("Positive duration required")
+    stopped = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stopped.set)
+    session = MovesenseSession(sensor, output, ecg_rate=ecg_rate, acc_rate=acc_rate, logs=diagnostics)
+    failure = None
+    try:
+        await session.start()
+        print(f"Connecting; session: {session.path}", flush=True)
+        ready_at = None
+        began = time.monotonic()
+        while not stopped.is_set() and not session.task.done():
+            now = time.monotonic()
+            if ready_at is None and session.state == "recording":
+                ready_at = now
+                print(f"Recording: ECG {ecg_rate} Hz, ACC {acc_rate if acc_rate else 'off'}", flush=True)
+            if ready_at is None and now - began > 120:
+                raise TimeoutError("Both streams did not reach the recording files within 120 seconds")
+            if ready_at is not None and seconds is not None and now - ready_at >= seconds:
+                break
+            await asyncio.sleep(.1)
+    except Exception as error:
+        failure = error
+    finally:
+        await session.stop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+    if session.path is None:
+        raise failure or RuntimeError("Recording could not be opened")
+    result = await session.check()
+    print(json.dumps({"session": str(session.path), "assessment": result}, indent=2))
+    if failure:
+        raise failure
+    if session.error:
+        raise RuntimeError(session.error)
+    return session.path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sensor", help="Serial, advertised name or Bluetooth address")
+    parser.add_argument("--seconds", type=float, help="Duration after fresh file output; omit to record until Ctrl-C")
+    parser.add_argument("--ecg-rate", type=int, default=512)
+    parser.add_argument("--acc-rate", type=int, default=104, help="Nominal rate; 0 disables acceleration")
+    parser.add_argument("--output", type=Path, default=Path("recordings"))
+    parser.add_argument("--diagnostics", action="store_true", help="Also record detailed protocol logs")
+    parser.add_argument("--check", type=Path, metavar="SESSION", help="Only verify an existing recording")
+    args = parser.parse_args()
+    if args.check:
+        result = check_brainflow_session(args.check)
+        print(json.dumps(result, indent=2))
+        raise SystemExit(0 if result["driver_to_file"] == "PASS" and result["completion"] == "stopped" else 1)
+    from brainflow.board_shim import BoardShim
+    if not args.diagnostics:
+        BoardShim.disable_board_logger()
+    asyncio.run(record(args.sensor, args.seconds, ecg_rate=args.ecg_rate,
+                       acc_rate=args.acc_rate or None, output=args.output, diagnostics=args.diagnostics))
+
+
+if __name__ == "__main__":
+    main()

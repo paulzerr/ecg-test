@@ -1,0 +1,120 @@
+# Movesense BrainFlow recorder
+
+Linux/Python host implementation for Movesense GSP Default Firmware. ECG512 +
+ACC104 is the default profile. Requested rates are nominal; the device's original
+timestamps and values are retained. The API does not silently change rates.
+
+## Responsibilities
+
+- `BleSource` and `GspFrames`: discover/verify the sensor, query capabilities,
+  decode original fragmented GSP batches and retain receipt clocks. Discovery
+  passes the observed BLEDevice into Bleak, avoiding an extra implicit scan.
+- `MovesenseSession`: connection ownership, bounded callback queue, per-stream
+  liveness, reconnects, old-callback fencing, independent counts/hashes and Stop.
+- `MovesenseBoard`, private board ID **1001**: validate complete batches, admit
+  frames to BrainFlow, expose independently counted native totals. Batches enter
+  through the existing `config_board_with_bytes` API, in the same process.
+- Unchanged BrainFlow: ring buffers and direct file streamers.
+- `check_brainflow_session`: reconstruct native batches, verify sequences and
+  metadata, reconcile hashes/totals and report timing after capture.
+
+There is no UDP bridge or second measurement recorder. The native board requires
+the Python BLE frontend; selecting board 1001 alone in another BrainFlow language
+does not connect a sensor. An Android/native BLE frontend is future work.
+
+## Build
+
+```bash
+python -m pip install -e '.[brainflow]'
+python brainflow_driver/build.py
+```
+
+Use a project virtual environment. The build downloads upstream tag 5.24.0,
+checks commit `915009afb0a0ea41095dc9cf90e28a99bef8c38f`, adds the board header,
+registration and description, builds BoardController, then installs that library
+into this interpreter's BrainFlow package. It does not edit the installed Python
+binding. Build products and downloaded source stay in ignored `.brainflow-build/`.
+
+`--source references/brainflow-evaluation/source` reuses a downloaded git checkout;
+its working changes are ignored. `--jobs N` controls compilation parallelism.
+Reinstalling the BrainFlow wheel requires rebuilding/reinstalling this board.
+Other optional native vendor/BLE backends are disabled in this minimal build;
+support for those boards is not claimed by this build configuration.
+
+## Files and timing
+
+Each new process/session creates a new `.brainflow` directory:
+
+| File | Contents |
+| --- | --- |
+| `ecg.tsv`, `acc.tsv` | BrainFlow's direct recording, one sample frame per line |
+| `metadata.json` | Streams, column names, host boot/process IDs, driver build |
+| `segments.json` | Verified sensor identity, each connection's boundaries and reason |
+| `attempts.json` | Connection attempts, including failures before subscriptions |
+| `completion.json` | Independent received/admitted/native counts and SHA-256 hashes |
+| `assessment.json` | Explicit post-recording check result |
+| `device-before/` | Original readable device state and exact planned subscriptions |
+| `debug.jsonl` | Optional diagnostics only |
+
+Default preset 0 is ECG; auxiliary preset 1 is acceleration. Both have 19 rows.
+The full column mapping is in `metadata.json` and `brainflow_format.COLUMNS`.
+Dynamic nominal rates are available through `get_board_sampling_rate(preset)`;
+BrainFlow's static descriptor defaults remain 512/104.
+
+ECG signal values remain **original signed ADC counts**. A physical voltage scale
+is not assumed. Acceleration signal values are m/s². Additional unsigned integer
+columns retain every original int32/float32 bit, so the text writer's six-decimal
+formatting does not lose the native measurements. Use `file_batches()` to recover
+the exact original bytes; ordinary signal columns alone can have decimal rounding.
+Non-finite motion values are rejected visibly rather than silently altered.
+
+Device milliseconds anchor the **first sample of a batch**. There is no device
+sample counter in this GSP payload: sample/batch indices are explicitly assigned
+by the host. Nanosecond host monotonic and UTC receipt clocks are split into two
+integer words each, preserving them exactly. BrainFlow's standard timestamp row
+is **host batch receipt UTC**, repeated for each sample in that batch. It is not
+a reconstructed acquisition timestamp. No correction/resampling is applied.
+
+Readiness requires a fresh complete file row from every enabled stream in the
+current connection generation. This establishes visible file output, not fsync
+durability. Per-stream silence triggers a reconnect to the pinned sensor; file
+output stalls with continuing input fail the session. Reconnects do not reset
+sample indices or disguise missing time. Sensor boot identity remains unknown
+where the firmware does not expose it; backward device time is reported as an
+irregularity, not interpreted as proof of reboot.
+
+## Verification and limits
+
+The worker calls BrainFlow outside Bluetooth callbacks. Its bounded queue absorbs
+bursts; exhaustion is terminal and explicitly counted. Stop fences new input,
+cleans up Bluetooth, drains accepted batches and closes BrainFlow's files.
+`check()` then fsyncs the closed files and checks them incrementally with bounded
+memory. It compares original bytes and batch metadata against hashes computed
+before BrainFlow admission, and compares file counts with Python and native
+driver totals. Whole-batch tail loss is detectable even when the file is otherwise
+well formed. Missing final accounting produces UNKNOWN, not a clean result.
+
+The untouched stock writer still ignores individual write/close failures. Live
+progress checks can detect a stall; final verification detects missing/changed
+data. Neither recovers unwritten samples. There is no periodic fsync guarantee
+during acquisition, no automatic process-restart resume and no claim of an
+exact crash-loss bound. A writer that exceeds its Stop deadline is not declared
+closed or safe to check. Normal and diagnostic recording use the same data path.
+
+Timing results include device interval ranges, nominal-rate residuals and observed
+rates by connection segment. Timestamp anomalies do not establish an exact number
+of missing sensor conversions. Matching hashes establish retention from decoded
+host batches to file, not loss-free operation inside the device or radio.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+BrainFlow integration tests use the real custom board and stock writer; they are
+explicitly skipped when the optional driver has not been built. They cover exact
+native words/clocks, fragment decoding, reconnects, stale callbacks, missing
+streams, Stop races, overload, corrupted/truncated files, missing final accounting
+and a forced process-local file-size failure. These do not replace physical or
+overnight qualification.

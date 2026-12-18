@@ -1,0 +1,194 @@
+"""Lossless native words and batch timing inside BrainFlow's text recordings."""
+
+from collections import Counter
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+
+from .model import Batch, Stream
+
+BOARD_ID = 1001
+PRESETS = {"ecg": 0, "acc": 1}
+COLUMNS = ["sample_index", "value_x", "value_y", "value_z", "raw_x", "raw_y", "raw_z",
+           "device_ms", "batch_offset", "batch_count", "batch_index", "generation", "gsp_reference",
+           "monotonic_low32", "monotonic_high32", "utc_low32", "utc_high32",
+           "receipt_unix_seconds", "marker"]
+
+
+def fingerprint(batch: Batch, sample_index: int, batch_index: int, generation: int) -> bytes:
+    return struct.pack("<QQIIIIQQ", sample_index, batch_index, generation,
+                       batch.device_timestamp, batch.count, batch.protocol[0],
+                       batch.monotonic_ns, batch.utc_ns) + batch.data
+
+
+def encode_batch(batch: Batch, sample_index: int, batch_index: int, generation: int) -> bytes:
+    if (batch.stream not in PRESETS or len(batch.protocol) != 5
+            or batch.protocol[1:] != struct.pack("<I", batch.device_timestamp)
+            or batch.timestamp_provenance != "movesense_uptime_ms_batch_first_anchor"
+            or not 1 <= batch.protocol[0] <= 250 or not 1 <= generation < 2**32
+            or not 0 <= sample_index < 2**53 - batch.count or not 0 <= batch_index < 2**53):
+        raise ValueError("Invalid Movesense BrainFlow batch contract")
+    axes = 1 if batch.stream == "ecg" else 3
+    raw = struct.unpack(f"<{batch.count * axes}I", batch.data)
+    values = struct.unpack(f"<{batch.count * axes}{'i' if axes == 1 else 'f'}", batch.data)
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Non-finite Movesense sample")
+    rows = []
+    for offset in range(batch.count):
+        start = offset * axes
+        signal = list(values[start:start + axes]) + [0] * (3 - axes)
+        words = list(raw[start:start + axes]) + [0] * (3 - axes)
+        rows.extend([sample_index + offset, *signal, *words, batch.device_timestamp,
+                     offset, batch.count, batch_index, generation, batch.protocol[0],
+                     batch.monotonic_ns & 0xffffffff, batch.monotonic_ns >> 32,
+                     batch.utc_ns & 0xffffffff, batch.utc_ns >> 32, batch.utc_ns / 1e9, 0])
+    return struct.pack("<II", PRESETS[batch.stream], batch.count) + struct.pack(f"<{len(rows)}d", *rows)
+
+
+def parse_row(line: str) -> list[float]:
+    if not line.endswith("\n"):
+        raise ValueError("Partial final file row")
+    row = [float(value) for value in line.split()]
+    if len(row) != len(COLUMNS) or not all(math.isfinite(value) for value in row):
+        raise ValueError("Invalid BrainFlow file row")
+    for index in [0, *range(4, 17)]:
+        if not 0 <= row[index] < 2**53 or int(row[index]) != row[index]:
+            raise ValueError(f"Invalid integer column {COLUMNS[index]}")
+    for index in [4, 5, 6, 7, 13, 14, 15, 16]:
+        if row[index] >= 2**32:
+            raise ValueError(f"Out-of-range column {COLUMNS[index]}")
+    return row
+
+
+def file_batches(path: Path, stream: str):
+    """Stream the file; reconstruct original batch bytes without loading it into RAM."""
+    axes = 1 if stream == "ecg" else 3
+    with path.open() as file:
+        expected_index = expected_batch = 0
+        previous_generation = 0
+        while line := file.readline():
+            first = parse_row(line)
+            count, generation = int(first[9]), int(first[11])
+            if not 1 <= count <= 4096 or not previous_generation <= generation < 2**32 or generation < 1:
+                raise ValueError("Invalid batch count/generation")
+            if first[0] != expected_index or first[10] != expected_batch or not 1 <= first[12] <= 250:
+                raise ValueError("Sample/batch sequence or GSP reference mismatch")
+            raw = bytearray()
+            for offset in range(count):
+                row = first if offset == 0 else parse_row(file.readline())
+                if (row[0] != expected_index + offset or row[8] != offset
+                        or row[7] != first[7] or row[9:17] != first[9:17] or row[17] != first[17]):
+                    raise ValueError("Inconsistent batch metadata/order")
+                words = [int(value) for value in row[4:4 + axes]]
+                payload = struct.pack(f"<{axes}I", *words)
+                values = struct.unpack(f"<{axes}{'i' if axes == 1 else 'f'}", payload)
+                if not all(math.isfinite(value) and abs(row[1 + axis] - value) <= 0.000000501
+                           for axis, value in enumerate(values)):
+                    raise ValueError("Signal column differs from original native word")
+                if axes == 1 and (row[2:4] != [0, 0] or row[5:7] != [0, 0]):
+                    raise ValueError("Unexpected unused ECG columns")
+                raw.extend(payload)
+            anchor = int(first[7])
+            mono = int(first[13]) | int(first[14]) << 32
+            utc = int(first[15]) | int(first[16]) << 32
+            if abs(first[17] - utc / 1e9) > 0.000001:
+                raise ValueError("Receipt timestamp differs from original clock words")
+            batch = Batch(stream, bytes(raw), count, anchor, "movesense_uptime_ms_batch_first_anchor",
+                          mono, utc, bytes([int(first[12])]) + struct.pack("<I", anchor))
+            yield batch, expected_index, expected_batch, generation
+            expected_index += count
+            expected_batch += 1
+            previous_generation = generation
+
+
+def visible_boundary(path: Path) -> dict | None:
+    """Last complete row only, for cheap live freshness checks (not durability)."""
+    if not path.exists():
+        return None
+    with path.open("rb") as file:
+        file.seek(0, 2)
+        length = file.tell()
+        start = max(0, length - 16384)
+        file.seek(start)
+        lines = file.read().split(b"\n")
+    for line in reversed(lines[1 if start else 0:-1]):
+        if line:
+            row = parse_row(line.decode() + "\n")
+            return {"sample_index": int(row[0]), "generation": int(row[11]),
+                    "monotonic_ns": int(row[13]) | int(row[14]) << 32}
+    return None
+
+
+def check_brainflow_session(path: Path) -> dict:
+    """Compare saved native bytes AND metadata with independent driver hashes/totals."""
+    path = Path(path)
+    metadata = json.loads((path / "metadata.json").read_text())
+    completion = json.loads((path / "completion.json").read_text()) if (path / "completion.json").exists() else None
+    streams = {}
+    for key, settings in metadata["streams"].items():
+        samples = batches = 0
+        digest, events = hashlib.sha256(), Counter()
+        previous = first = last = None
+        delta_min = delta_max = None
+        max_residual = 0.0
+        segment_rates = []
+        error = None
+        try:
+            for batch, index, number, generation in file_batches(path / f"{key}.tsv", key):
+                batch.validate({key: Stream(**settings)})
+                digest.update(fingerprint(batch, index, number, generation))
+                current = (batch, index, generation)
+                if previous is not None and previous[2] == generation:
+                    old = previous[0]
+                    delta = batch.device_timestamp - old.device_timestamp
+                    if old.device_timestamp > 0xf0000000 and batch.device_timestamp < 0x0fffffff:
+                        delta += 2**32
+                        events["device_clock_wraps"] += 1
+                    expected = old.count * 1000 / settings["rate"]
+                    delta_min = delta if delta_min is None else min(delta_min, delta)
+                    delta_max = delta if delta_max is None else max(delta_max, delta)
+                    max_residual = max(max_residual, abs(delta - expected))
+                    if delta <= 0 or abs(delta - expected) > max(2, expected * .2):
+                        events["device_anchor_irregularities"] += 1
+                    if batch.monotonic_ns < old.monotonic_ns:
+                        events["host_monotonic_reversals"] += 1
+                    if abs((batch.utc_ns - old.utc_ns) - (batch.monotonic_ns - old.monotonic_ns)) > 5_000_000:
+                        events["host_wall_clock_steps_over_5ms"] += 1
+                else:
+                    if first and last and last[0].device_timestamp > first[0].device_timestamp:
+                        segment_rates.append((last[1] - first[1]) * 1000 /
+                                             (last[0].device_timestamp - first[0].device_timestamp))
+                    first = current
+                    events["segments"] += 1
+                previous = last = current
+                samples += batch.count
+                batches += 1
+        except (OSError, ValueError, KeyError, struct.error) as failure:
+            error = str(failure)
+        if first and last and last[0].device_timestamp > first[0].device_timestamp:
+            segment_rates.append((last[1] - first[1]) * 1000 /
+                                 (last[0].device_timestamp - first[0].device_timestamp))
+        expected = completion["accepted"].get(key) if completion else None
+        observed = {"samples": samples, "batches": batches, "sha256": digest.hexdigest()}
+        equal = completion is not None and observed == expected and not error
+        native = (completion.get("native") or {}) if completion else {}
+        native_count = native.get("samples", [None, None])[PRESETS[key]]
+        received = completion.get("received", {}).get(key, 0) if completion else None
+        rejected = completion.get("rejected", {}).get(key, 0) if completion else None
+        reconciled = equal and native_count == samples and received == samples and rejected == 0
+        streams[key] = {**observed, "file_integrity": "FAIL" if error else "PASS",
+                        "driver_to_file": ("PASS" if reconciled else "FAIL") if completion else "UNKNOWN",
+                        "expected": expected, "native_samples": native_count, "error": error,
+                        "timing": {**events, "batch_delta_ms_min": delta_min, "batch_delta_ms_max": delta_max,
+                                   "max_nominal_batch_residual_ms": max_residual,
+                                   "segment_observed_rates_hz": segment_rates},
+                        "upstream_sample_loss": "UNKNOWN"}
+    passed = bool(streams) and all(value["driver_to_file"] == "PASS" and value["samples"] > 0
+                                   for value in streams.values())
+    return {"file_integrity": "PASS" if all(v["file_integrity"] == "PASS" for v in streams.values()) else "FAIL",
+            "driver_to_file": "UNKNOWN" if completion is None else "PASS" if passed else "FAIL",
+            "completion": "UNKNOWN" if completion is None else completion["state"],
+            "error": None if completion is None else completion["error"], "streams": streams,
+            "upstream_sample_loss": "UNKNOWN", "durability": "No periodic fsync guarantee from stock BrainFlow writer"}

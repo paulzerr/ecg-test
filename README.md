@@ -1,5 +1,55 @@
 # ECG at home — Python recorder
 
+## Movesense with BrainFlow
+
+The BrainFlow backend records ECG512 + ACC104 directly to BrainFlow text files.
+It reuses the BLE decoder, adds a registered native board and a small session
+controller, and verifies the finished files against independent counts and
+hashes. It does not run the native `Recorder` or write a second measurement copy.
+
+Install/build in a project-local environment on Linux (CMake and a C++ compiler
+are needed once). The build adds board ID 1001 to pinned BrainFlow 5.24.0;
+its file writer and buffer implementation are unchanged.
+
+```bash
+python -m pip install -e '.[brainflow]'
+python brainflow_driver/build.py
+movesense-record --sensor 234130000644 --ecg-rate 512 --acc-rate 104 --seconds 60
+```
+
+Omit `--seconds` to record until Ctrl-C. Duration begins when both files contain
+fresh data. `--acc-rate 0` records ECG only. `--diagnostics` also saves raw protocol
+and lifecycle logs. The [example](examples/record_movesense_brainflow.py) runs as
+`python -m examples.record_movesense_brainflow` with the same parameters.
+
+```python
+import asyncio
+from pathlib import Path
+from ecg_recorder import MovesenseSession
+
+async def record():
+    session = await MovesenseSession(
+        "234130000644", Path("recordings"), ecg_rate=512, acc_rate=104
+    ).start()
+    try:
+        await session.wait_ready(timeout=120)
+        await asyncio.sleep(60)
+    finally:
+        await session.stop()
+    result = await session.check()
+    return session.path, result
+
+print(asyncio.run(record()))
+```
+
+`check()` reports file preservation separately from device/transport timing. CLI
+recording automatically runs this check after Stop; SDK callers explicitly run it.
+Recheck without changing files using `movesense-record --check SESSION`.
+
+See [the BrainFlow contract](brainflow_driver/README.md) for units, exact raw-word
+reconstruction, reconnects and storage limitations. The older direct-native
+backend remains available below.
+
 A Linux SDK and CLI for native ECG and chest motion. One bounded measurement queue
 feeds one file writer. Normal recording includes frame validation, sample
 accounting, per-stream liveness and periodic native fsync/progress. Optional
