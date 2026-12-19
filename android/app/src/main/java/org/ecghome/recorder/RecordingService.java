@@ -15,7 +15,11 @@ public final class RecordingService extends Service {
     private PowerManager.WakeLock wake;
     @Override public int onStartCommand(Intent intent,int flags,int startId) {
         if(intent==null)return START_NOT_STICKY;
-        if("stop".equals(intent.getAction())) {if(session!=null)session.requestStop();return START_NOT_STICKY;}
+        if("stop".equals(intent.getAction())) {
+            if(session!=null && !session.finished)session.requestStop();
+            else {stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
+            return START_NOT_STICKY;
+        }
         if(session!=null && !session.finished)return START_NOT_STICKY;
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("recording","Recording",NotificationManager.IMPORTANCE_LOW));
         startForeground(1,notification("Starting"),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
@@ -25,7 +29,7 @@ public final class RecordingService extends Service {
         RecordingSession current=session;PowerManager.WakeLock currentWake=wake;
         worker.execute(()->{try{current.run();}finally{main.post(()->{
             if(currentWake.isHeld())currentWake.release();
-            if(session==current){stopForeground(STOP_FOREGROUND_REMOVE);stopSelf(startId);}
+            if(session==current){stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
         });}});
         main.post(new Runnable(){
             int ticks=0;

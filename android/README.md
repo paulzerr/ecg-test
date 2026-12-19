@@ -66,7 +66,9 @@ No periodic fsync or crash-loss bound is claimed. A killed process leaves an
 unfinished recording; a later Start creates a new session. There is no automatic
 restart/resume, silent sensor reset, rate lowering or gap filling. A 30-second
 Stop timeout leaves files explicitly unverified while native cleanup is still
-running. Stop during discovery can take the remainder of its 20-second scan.
+running. Discovery checks Stop between polls; an OS Bluetooth call already in
+progress can still delay cleanup. Files are declared closed only after successful
+native release, and verification never runs while they remain open.
 
 ## Tests
 
@@ -75,7 +77,8 @@ android/gradlew -p android connectedDebugAndroidTest
 ```
 
 JVM tests exercise exact int32/float32 words, non-finite values, clocks, readiness,
-truncation, corruption and missing tails. Instrumented tests load the real native
+truncation, corruption, missing tails and Stop during blocked metadata persistence.
+Instrumented tests load the real native
 Android driver without starting Bluetooth, then feed simulated frames through
 the Android BrainFlow writer and verify them independently. They do not qualify
 physical phone Bluetooth, foreground lifecycle, screen-off recording or reconnects.

@@ -25,6 +25,7 @@ final class RecordingSession {
     private final int ecgRate,accRate;
     private final boolean diagnostics;
     private final ScheduledExecutorService deadlines=Executors.newSingleThreadScheduledExecutor();
+    private final Object persistenceLock=new Object();
     private ScheduledFuture<?> deadline;
     private BoardShim board;
     private JSONObject status;
@@ -48,7 +49,7 @@ final class RecordingSession {
     }
     void run() {
         try {
-            if(ecgRate<=0 || accRate<0 || sensor.isEmpty())throw new IllegalArgumentException("Select sensor and rates");
+            if(ecgRate<=0 || accRate<0 || sensor==null || sensor.isEmpty())throw new IllegalArgumentException("Select sensor and rates");
             File root=new File(context.getExternalFilesDir(null),"recordings");
             folder=new File(root,System.currentTimeMillis()+"_"+UUID.randomUUID()+".brainflow");
             if(!folder.mkdirs())throw new IOException("Could not create session folder");
@@ -68,30 +69,33 @@ final class RecordingSession {
                 .put("periodic_fsync",false);
             write("metadata.json",metadata);
             BrainFlowInputParams params=new BrainFlowInputParams();
-            if(sensor.contains(":"))params.mac_address=sensor;else params.serial_number=sensor.replace("Movesense ","").trim();
+            if(sensor.contains(":"))params.mac_address=sensor.trim().toUpperCase(java.util.Locale.ROOT);else params.serial_number=sensor.replace("Movesense ","").trim();
             params.other_info=new JSONObject().put("evidence_folder",evidence.getAbsolutePath())
                 .put("diagnostics_path",diagnostics?new File(folder,"debug.jsonl").getAbsolutePath():"")
                 .put("stall_seconds",10).toString();
-            board=new BoardShim(1003,params);board.prepare_session();
+            board=new BoardShim(1003,params);board.prepare_session();writerOpen=true;
             board.config_board(new JSONObject().put("ecg_rate",ecgRate).put("acc_rate",accRate).toString());
             board.add_streamer("file://"+new File(folder,"ecg.tsv").getAbsolutePath()+":w",0);
             if(accRate>0)board.add_streamer("file://"+new File(folder,"acc.tsv").getAbsolutePath()+":w",1);
             if(stopping.get())return;
             board.start_stream(Math.max(1024,Math.max(ecgRate,accRate)*30));started=true;writerOpen=true;
-            long generation=0,firstInput=0;String history="";
+            long generation=0,stalledSince=0;String history="";
             while(!stopping.get()) {
                 status=new JSONObject(board.config_board("status"));
                 if(!status.isNull("error"))throw new IOException(status.getString("error"));
                 long currentGeneration=status.getLong("generation"),now=System.nanoTime();
-                if(currentGeneration!=generation){generation=currentGeneration;firstInput=0;}
+                if(currentGeneration!=generation){generation=currentGeneration;stalledSince=0;}
                 updateHistory("segment",segments);updateHistory("attempt",attempts);
                 String next=segments.toString()+attempts.toString();
                 if(!next.equals(history)){writeHistory();history=next;}
                 String nativeState=status.getString("state");
                 if(nativeState.equals("recording")) {
-                    if(firstInput==0)firstInput=now;
                     boolean fresh=fresh("ecg",generation,now)&&(accRate==0||fresh("acc",generation,now));
-                    if(!fresh && now-firstInput>10_000_000_000L)throw new IOException("Input continues but files stopped progressing");
+                    JSONObject arrival=status.getJSONObject("last_arrival_ns");
+                    boolean inputFresh=now-arrival.getLong("ecg")<10_000_000_000L &&
+                        (accRate==0||now-arrival.getLong("acc")<10_000_000_000L);
+                    stalledSince=inputFresh && !fresh?(stalledSince==0?now:stalledSince):0;
+                    if(stalledSince!=0 && now-stalledSince>10_000_000_000L)throw new IOException("Input continues but files stopped progressing");
                     state=fresh?"recording":"starting";everRecorded|=fresh;
                 }else {
                     state=nativeState;
@@ -99,21 +103,23 @@ final class RecordingSession {
                 }
                 Thread.sleep(200);
             }
-        }catch(Exception failure){error=failure.toString();}
+        }catch(Exception|LinkageError failure){error=failure.toString();}
         finally {
             if(deadline==null)requestStop();
             try {
                 if(board!=null) {
                     if(started)board.stop_stream();
-                    writerOpen=false;
                     if(board.is_prepared()) {
                         status=new JSONObject(board.config_board("status"));
                         updateHistory("segment",segments);updateHistory("attempt",attempts);
                     }
                 }
-            }catch(Exception failure){error="Native stop failed: "+failure;}
+            }catch(Exception|LinkageError failure){error=(error==null?"":error+"; ")+"Native stop failed: "+failure;}
             finally {
-                if(!writerOpen && board!=null)try{if(board.is_prepared())board.release_session();}catch(Exception failure){error="Native release failed: "+failure;}
+                if(board!=null)try{
+                    if(board.is_prepared())board.release_session();
+                    board=null;writerOpen=false;
+                }catch(Exception|LinkageError failure){error=(error==null?"":error+"; ")+"Native release failed: "+failure;}
             }
             if(deadline!=null)deadline.cancel(false);
             deadlines.shutdown();
@@ -171,10 +177,12 @@ final class RecordingSession {
         for(int i=Math.max(0,entries.length()-1);i<count;i++)entries.put(i,new JSONObject(board.config_board(kind+":"+i)));
     }
     private void writeHistory()throws Exception {write("segments.json",segments);write("attempts.json",attempts);}
-    private synchronized void write(String name,Object value)throws IOException {
+    private void write(String name,Object value)throws IOException {
+        synchronized(persistenceLock) {
         File destination=new File(folder,name),temporary=new File(folder,name+".partial");
         try(FileOutputStream file=new FileOutputStream(temporary)) {file.write((value.toString()+"\n").getBytes(StandardCharsets.UTF_8));file.getFD().sync();}
         if(!temporary.renameTo(destination))throw new IOException("Could not save "+name);
+        }
     }
     private static JSONObject stream(int rate,String encoding,String units,int axes)throws JSONException {
         return new JSONObject().put("rate",rate).put("encoding",encoding).put("units",units).put("axes",axes);

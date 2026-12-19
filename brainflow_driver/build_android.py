@@ -29,6 +29,7 @@ def main():
     if args.source:command+=['--source',str(args.source.resolve())]
     subprocess.run(command,check=True,env=environment)
     source=work/'source';aar=root/'android/app/libs/brainflow-android.aar'
+    shutil.rmtree(source/'tools/jniLibs',ignore_errors=True)
     command=[sys.executable,str(source/'tools/build_android_aar.py'),
         '--android-sdk-root',str(args.sdk_root.resolve()),'--android-api-level','android-31',
         '--output',str(aar),'--build-native','--allow-missing-abis','--abis',*args.abis,
@@ -46,6 +47,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=work) as temporary:
         package=Path(temporary)
         with zipfile.ZipFile(aar) as archive:archive.extractall(package)
+        actual={folder.name for folder in (package/'jni').iterdir() if folder.is_dir()}
+        if actual!=set(args.abis):raise RuntimeError(f'Android ABI mismatch: expected {args.abis}, got {sorted(actual)}')
         for library in (package/'jni').glob('*/*.so'):
             saved=symbols/library.relative_to(package/'jni');saved.parent.mkdir(exist_ok=True,parents=True)
             shutil.copy2(library,saved)
