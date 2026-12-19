@@ -204,3 +204,13 @@ assessment = await session.check()
 
 CLI: `ecg-brainflow-record --family polar --sensor H10_SERIAL --seconds 60`.
 See [device formats and qualification limits](brainflow_driver/README.md).
+
+Movesense GSP acquisition is also available in C++:
+
+```bash
+ecg-brainflow-record --transport native --sensor 234130000644 --seconds 60
+```
+
+Use `NativeMovesenseSession` for the same async start/readiness/stop/check workflow.
+The Python transport remains the default reference path. See the [native driver
+contract and physical qualification limits](brainflow_driver/README.md#native-c-movesense-acquisition).

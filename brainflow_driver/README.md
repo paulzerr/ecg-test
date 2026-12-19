@@ -1,7 +1,7 @@
 # Movesense BrainFlow recorder
 
-Linux/Python host implementation for Movesense GSP Default Firmware. ECG512 +
-ACC104 is the default profile. Requested rates are nominal; the device's original
+Linux session implementation with Python or native C++ acquisition for Movesense
+GSP Default Firmware. ECG512 + ACC104 is the default profile. Requested rates are nominal; the device's original
 timestamps and values are retained. The API does not silently change rates.
 
 ## Responsibilities
@@ -18,9 +18,9 @@ timestamps and values are retained. The API does not silently change rates.
 - `check_brainflow_session`: reconstruct native batches, verify sequences and
   metadata, reconcile hashes/totals and report timing after capture.
 
-There is no UDP bridge or second measurement recorder. The native board requires
-the Python BLE frontend; selecting board 1001 alone in another BrainFlow language
-does not connect a sensor. An Android/native BLE frontend is future work.
+There is no UDP bridge or second measurement recorder. Board 1001 requires the
+Python BLE frontend. Board 1003 owns the complete native GSP acquisition path and can be called through BrainFlow's other bindings. The
+Android library build and physical Android qualification remain later work.
 
 ## Build
 
@@ -32,8 +32,11 @@ python brainflow_driver/build.py
 Use a project virtual environment. The build downloads upstream tag 5.24.0,
 checks commit `915009afb0a0ea41095dc9cf90e28a99bef8c38f`, adds the board header,
 registration and description, builds BoardController, then installs that library
-into this interpreter's BrainFlow package. It does not edit the installed Python
-binding. Build products and downloaded source stay in ignored `.brainflow-build/`.
+into this interpreter's BrainFlow package. It adds the three private board enum
+names to the pinned Python binding. It also registers their IDs in the staged C++, Java, C#, TypeScript, MATLAB, Julia, Swift
+and Rust bindings; R uses the Python binding. No per-language protocol rewrite is
+needed. Only the Linux/Python installation is built and software-tested here.
+Build products and downloaded source stay in ignored `.brainflow-build/`.
 
 `--source references/brainflow-evaluation/source` reuses a downloaded git checkout;
 its working changes are ignored. `--jobs N` controls compilation parallelism.
@@ -160,3 +163,91 @@ compatibility check on the actual H10 firmware before claiming physical support.
 The Polar tests use native BrainFlow and its unchanged file writer, with generated
 PMD inputs and existing protocol fixtures. They establish software behavior, not
 physical H10 qualification. No H10 was available for a live test in this round.
+
+## Native C++ Movesense acquisition
+
+```bash
+ecg-brainflow-record --family movesense --transport native --sensor 234130000644 --seconds 60
+```
+
+```python
+import asyncio
+from ecg_recorder import NativeMovesenseSession
+
+async def main():
+    session = await NativeMovesenseSession("234130000644", ecg_rate=512, acc_rate=104).start()
+    try:
+        await session.wait_ready()
+        await asyncio.sleep(60)
+    finally:
+        await session.stop()
+    return await session.check()
+
+asyncio.run(main())
+```
+
+`NativeMovesenseSession` supervises files and recording readiness; it does not
+connect through Bleak or forward measurements from Python. Private board 1003
+owns discovery, serial verification, capability/config reads, subscriptions,
+fragment assembly, host clocks, bounded batch intake, reconnects and admission
+into BrainFlow. A worker writes measurements outside the BLE callback. Native
+counts/hashes are computed before queue admission and reconciled with independently
+parsed files after Stop. The original Movesense 19-column format is unchanged.
+
+A silent stream triggers reconnection to the pinned serial and a new connection
+generation. Identity/firmware changes, invalid packets, unknown command outcomes,
+unsupported rates and queue exhaustion are explicit failures. Sensor reset,
+clock writes and automatic rate reduction are absent. Connection attempts and
+recording segments are recorded separately. No samples are reconstructed across
+an interruption. Device reboot identity remains unknown.
+
+The native board requires an existing writable evidence directory in
+`BrainFlowInputParams.other_info`. It saves original notification/configuration
+state and planned commands before subscriptions. The Python session creates the
+directory automatically. For a direct BrainFlow call in any binding, provide:
+
+```json
+{"evidence_folder":"/absolute/existing/device-before","adapter_index":0,"queue_batches":8192,"stall_seconds":10}
+```
+
+Set `params.serial_number`, or `params.mac_address`, to select a sensor. Call
+`prepare_session()`, configure the supported ECG/ACC rates with
+`config_board('{"ecg_rate":512,"acc_rate":104}')`, attach file streamers and call
+`start_stream()`. An ACC rate of zero disables its subscription. `status` reports
+acquisition state, independent source counts/hashes, native row totals, timing
+warning counts and history lengths. `segment:N` and `attempt:N` retrieve one
+history entry each, keeping responses within BrainFlow's 4 KiB response buffer.
+Standard BrainFlow timestamps remain host receipt time, not corrected sample
+acquisition times.
+
+`--diagnostics` selects an additional bounded native log queue/thread. It records
+commands and raw notifications separately from measurements. Logging omissions,
+limits and write errors appear in status; a full log queue does not stop
+acquisition. Normal mode does not start a log writer. The session reports
+recording only when fresh rows from every enabled stream are visible in its files;
+the native board's acquisition state alone does not establish file progress.
+
+Native `prepare_session()` validates local options; discovery/connection happens
+on the acquisition worker after `start_stream()`. This allows Stop during discovery
+or retry, but differs from drivers that complete connection in `prepare_session()`.
+Stop fences input, closes the BLE connection and drains accepted batches before
+closing files. The session imposes a Stop deadline and does not declare blocked
+native writes closed. There is no periodic fsync guarantee from the stock writer.
+
+The installer extends BrainFlow's existing BLE bridge with three existing
+SimpleBLE C APIs: scan result count/handle and descriptor reads. It uses the
+SimpleBLE library supplied with the pinned BrainFlow wheel on Linux. Static BLE
+builds call those same C APIs directly. The shared protocol core is C++11; SHA-256
+uses the MIT-licensed, pinned PicoSHA2 header with its license/source metadata
+under `third_party/`. BrainFlow's file writer is unchanged.
+
+Qualification: C++/Python decoder/encoded-frame/hash parity is checked on generated
+fragmented/interleaved packets and retained physical recordings, including the
+reproduced ECG gaps. Full acquisition tests use a private, test-only SimpleBLE
+library with the real custom BoardController and stock writer. These include
+identity mismatch, inaccessible original state, failed commands/partial starts,
+missing ACC, reconnect, malformed packets, overload, normal Stop and diagnostics.
+No native real-sensor recording succeeded in this round: the Movesense was absent
+when native testing became available. The port is not a demonstrated fix for the
+previous physical ECG gaps. Real Movesense and H10 recordings, longer qualification,
+and Android builds remain required before production/reliability claims.

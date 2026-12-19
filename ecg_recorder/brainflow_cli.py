@@ -11,13 +11,14 @@ import signal
 import time
 
 from ecg_recorder.brainflow_session import MovesenseSession, PolarSession
+from ecg_recorder.native_session import NativeMovesenseSession
 from ecg_recorder.brainflow_format import check_brainflow_session
 
 
 async def record(sensor: str | None, seconds: float | None = None, *,
                  ecg_rate: int | None = None, acc_rate: int | None | str = "default",
                  output: Path = Path("recordings"), diagnostics: bool = False,
-                 family: str = "movesense") -> Path:
+                 family: str = "movesense", transport: str = "python") -> Path:
     if seconds is not None and seconds <= 0:
         raise ValueError("Positive duration required")
     stopped = asyncio.Event()
@@ -26,9 +27,11 @@ async def record(sensor: str | None, seconds: float | None = None, *,
         loop.add_signal_handler(sig, stopped.set)
     if family not in ("movesense", "polar"):
         raise ValueError("Unknown sensor family")
+    if transport not in ("python", "native") or (family == "polar" and transport == "native"):
+        raise ValueError("Native acquisition currently supports Movesense only")
     ecg_rate = ecg_rate if ecg_rate is not None else (130 if family == "polar" else 512)
     acc_rate = (25 if family == "polar" else 104) if acc_rate == "default" else acc_rate
-    constructor = PolarSession if family == "polar" else MovesenseSession
+    constructor = PolarSession if family == "polar" else NativeMovesenseSession if transport == "native" else MovesenseSession
     session = constructor(sensor, output, ecg_rate=ecg_rate, acc_rate=acc_rate, logs=diagnostics)
     failure = None
     try:
@@ -67,6 +70,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sensor", help="Serial, advertised name or Bluetooth address")
     parser.add_argument("--family", choices=("movesense", "polar"), default="movesense")
+    parser.add_argument("--transport", choices=("python", "native"), default="python",
+                        help="Native C++ GSP acquisition is available for Movesense")
     parser.add_argument("--seconds", type=float, help="Duration after fresh file output; omit to record until Ctrl-C")
     parser.add_argument("--ecg-rate", type=int, help="Default: Movesense 512, Polar 130")
     parser.add_argument("--acc-rate", type=int, help="Default: Movesense 104, Polar 25; 0 disables acceleration")
@@ -83,7 +88,7 @@ def main() -> None:
         BoardShim.disable_board_logger()
     asyncio.run(record(args.sensor, args.seconds, ecg_rate=args.ecg_rate,
                        acc_rate="default" if args.acc_rate is None else args.acc_rate or None,
-                       output=args.output, diagnostics=args.diagnostics, family=args.family))
+                       output=args.output, diagnostics=args.diagnostics, family=args.family, transport=args.transport))
 
 
 if __name__ == "__main__":

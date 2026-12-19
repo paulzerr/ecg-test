@@ -2,7 +2,7 @@
 
     python brainflow_driver/build.py --source references/brainflow-evaluation/source
 
-Only board registration/description is added; BrainFlow's writer is unchanged.
+Board registration and BLE helper extensions are added; BrainFlow's writer is unchanged.
 """
 
 import argparse
@@ -17,6 +17,11 @@ import tarfile
 
 VERSION = "5.24.0"
 COMMIT = "915009afb0a0ea41095dc9cf90e28a99bef8c38f"
+
+
+def write_source(path: Path, text: str) -> None:
+    if not path.exists() or path.read_text() != text:
+        path.write_text(text)
 
 
 def main() -> None:
@@ -48,25 +53,68 @@ def main() -> None:
         with tarfile.open(fileobj=io.BytesIO(archive)) as files:
             files.extractall(source, filter="data")
     header = Path(__file__).with_name("movesense_board.h")
-    headers = [header, header.with_name("checked_board.h"), header.with_name("polar_board.h")]
+    headers = [header, *[header.with_name(name) for name in
+        ("checked_board.h", "polar_board.h", "gsp_protocol.h", "gsp_diagnostics.h", "movesense_native.h")]]
     for file in headers:
         shutil.copy2(file, source / "src/board_controller/inc" / file.name)
+    third_party = header.parent / "third_party"
+    shutil.copytree(third_party, source / "src/board_controller/inc/third_party", dirs_exist_ok=True)
+    # Extend upstream's existing dynamic/static BLE bridge with the three C APIs
+    # needed for discovery results and capturing notification state before writes.
+    extensions = [
+        ("size_t", "simpleble_adapter_scan_get_results_count", "simpleble_adapter_t handle", "handle", "0"),
+        ("simpleble_peripheral_t", "simpleble_adapter_scan_get_results_handle",
+         "simpleble_adapter_t handle, size_t index", "handle, index", "nullptr"),
+        ("simpleble_err_t", "simpleble_peripheral_read_descriptor",
+         "simpleble_peripheral_t handle, simpleble_uuid_t service, simpleble_uuid_t characteristic, "
+         "simpleble_uuid_t descriptor, uint8_t **data, size_t *data_length",
+         "handle, service, characteristic, descriptor, data, data_length", "SIMPLEBLE_FAILURE"),
+    ]
+    ble_header_path = "src/board_controller/inc/ble_lib_board.h"
+    ble_cpp_path = "src/board_controller/ble_lib_board.cpp"
+    def upstream_text(path: str) -> str:
+        return subprocess.check_output(["git", "-C", str(upstream), "show", f"{COMMIT}:{path}"]).decode()
+    ble_header, ble_cpp = upstream_text(ble_header_path), upstream_text(ble_cpp_path)
+    declarations = ""
+    for result, name, arguments, values, failure in extensions:
+        declarations += f"    {result} {name} ({arguments});\n"
+        # decltype uses upstream's exact C signature, including pointer levels.
+        ble_cpp += f'''\n{result} BLELibBoard::{name} ({arguments})
+{{
+#ifndef STATIC_SIMPLEBLE
+    std::lock_guard<std::mutex> lock (BLELibBoard::mutex);
+    if (!dll_loader) return {failure};
+    auto function = reinterpret_cast<decltype (&::{name})> (dll_loader->get_address ("{name}"));
+    return function ? function ({values}) : {failure};
+#else
+    return ::{name} ({values});
+#endif
+}}
+'''
+    write_source(source / ble_header_path, ble_header.replace("protected:\n", "protected:\n" + declarations))
+    # Dynamic builds do not generate SimpleBLE's export header. Declare only the
+    # existing C signatures here; static builds include upstream's full headers.
+    c_signatures = '\n'.join(f'{result} {name} ({arguments});' for result, name, arguments, _, _ in extensions)
+    write_source(source / ble_cpp_path, '#include "simplecble/types.h"\nextern "C" {\n' + c_signatures + '\n}\n' + ble_cpp)
     controller = source / "src/board_controller/board_controller.cpp"
     original = subprocess.check_output(["git", "-C", str(upstream), "show",
                                        f"{COMMIT}:src/board_controller/board_controller.cpp"]).decode()
-    controller.write_text(original.replace('#include "board.h"', '#include "board.h"\n#include "movesense_board.h"\n#include "polar_board.h"')
+    write_source(controller, original.replace('#include "board.h"', '#include "board.h"\n#include "movesense_board.h"\n#include "polar_board.h"\n#include "movesense_native.h"')
                           .replace("case BoardIds::PLAYBACK_FILE_BOARD:",
                                    "case static_cast<BoardIds> (1001):\n"
                                    "            board = std::make_shared<MovesenseBoard> (params);\n"
                                    "            break;\n        case static_cast<BoardIds> (1002):\n"
                                    "            board = std::make_shared<PolarBoard> (params);\n"
+                                   "            break;\n        case static_cast<BoardIds> (1003):\n"
+                                   "            board = std::make_shared<MovesenseNativeBoard> (params);\n"
                                    "            break;\n        case BoardIds::PLAYBACK_FILE_BOARD:"))
     description = source / "src/board_controller/brainflow_boards.cpp"
     original = subprocess.check_output(["git", "-C", str(upstream), "show",
                                        f"{COMMIT}:src/board_controller/brainflow_boards.cpp"]).decode()
     additions = ""
     for board_id, name, rates, rows in [(1001, "MovesenseHost", (512, 104), 19),
-                                        (1002, "PolarH10Host", (130, 25), 23)]:
+                                        (1002, "PolarH10Host", (130, 25), 23),
+                                        (1003, "MovesenseGSP", (512, 104), 19)]:
       for preset, rate, channels in [("default", rates[0], '"ecg_channels", {1}'),
                                       ("auxiliary", rates[1], '"accel_channels", {1, 2, 3}')]:
         others = ",".join(str(i) for i in [*range(4,17), *range(19,rows)])
@@ -79,7 +127,27 @@ def main() -> None:
     anchor = "}\n\nBrainFlowBoards boards_struct;"
     if original.count(anchor) != 1:
         raise RuntimeError("Unexpected upstream board registry")
-    description.write_text(original.replace(anchor, additions + anchor))
+    write_source(description, original.replace(anchor, additions + anchor))
+    # Bindings share the C++ driver; only enum registration is language-specific.
+    registrations = [
+        ("src/utils/inc/brainflow_constants.h", "    NO_BOARD = -100,", "    {} = {},"),
+        ("python_package/brainflow/board_shim.py", "    NO_BOARD = -100", "    {} = {}"),
+        ("java_package/brainflow/src/main/java/brainflow/BoardIds.java", "    NO_BOARD (-100),", "    {} ({}),"),
+        ("csharp_package/brainflow/brainflow/board_controller_library.cs", "        NO_BOARD = -100,", "        {} = {},"),
+        ("nodejs_package/brainflow/brainflow.types.ts", "    NO_BOARD = -100,", "    {} = {},"),
+        ("matlab_package/brainflow/BoardIds.m", "        NO_BOARD(-100)", "        {}({})"),
+        ("julia_package/brainflow/src/board_shim.jl", "    NO_BOARD = -100", "    {} = {}"),
+        ("swift_package/Sources/BrainFlow/BrainFlowEnums.swift", "    case NO_BOARD = -100", "    case {} = {}"),
+        ("rust_package/brainflow/src/ffi/constants.rs", "    NoBoard = -100,", "    {} = {},"),
+    ]
+    for path, anchor, template in registrations:
+        original = upstream_text(path)
+        if original.count(anchor) != 1:
+            raise RuntimeError(f"Unexpected binding enum in {path}")
+        names = ("MovesenseHostBoard", "PolarH10HostBoard", "MovesenseGspBoard") if path.startswith("rust") else (
+            "MOVESENSE_HOST_BOARD", "POLAR_H10_HOST_BOARD", "MOVESENSE_GSP_BOARD")
+        addition = "\n".join(template.format(name, number) for name, number in zip(names, (1001, 1002, 1003)))
+        write_source(source / path, original.replace(anchor, anchor + "\n" + addition))
     build = work / "build"
     subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
                     f"-DBRAINFLOW_VERSION={VERSION}", "-DBRAINFLOW_COPY_TO_PACKAGE_DIRS=OFF",
@@ -93,11 +161,23 @@ def main() -> None:
     temporary = destination.with_suffix(".so.partial")
     shutil.copy2(library, temporary)
     temporary.replace(destination)
+    # Install enum names into the pinned Python wheel without changing its API.
+    shim = destination.parent.parent / "board_shim.py"
+    text = shim.read_text()
+    names = ("MOVESENSE_HOST_BOARD", "POLAR_H10_HOST_BOARD", "MOVESENSE_GSP_BOARD")
+    for name in names:
+        text = "\n".join(line for line in text.split("\n") if not line.strip().startswith(name + " ="))
+    anchor = "    NO_BOARD = -100"
+    if text.count(anchor) != 1:
+        raise RuntimeError("Unexpected installed Python board enum")
+    additions = "\n".join(f"    {name} = {number}" for name, number in zip(names, (1001, 1002, 1003)))
+    write_source(shim, text.replace(anchor, anchor + "\n" + additions))
     (destination.parent / "movesense-build.json").write_text(json.dumps({
         "upstream_commit": COMMIT, "brainflow": VERSION, "board_id": 1001,
         "driver_sha256": hashlib.sha256(header.read_bytes()).hexdigest(),
-        "driver_files": {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in headers},
-        "board_ids": {"movesense": 1001, "polar": 1002},
+        "driver_files": {str(file.relative_to(header.parent)): hashlib.sha256(file.read_bytes()).hexdigest()
+                         for file in [*headers, *third_party.iterdir()]},
+        "board_ids": {"movesense": 1001, "polar": 1002, "movesense_native": 1003},
         "library_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
     }, indent=2) + "\n")
     print(f"Installed Movesense BrainFlow driver into {destination}")

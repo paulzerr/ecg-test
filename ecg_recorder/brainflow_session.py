@@ -101,15 +101,21 @@ class BrainFlowSession:
         if isinstance(self.source, BleSource):
             self.source.evidence_folder = self.path / "device-before"
         params = BrainFlowInputParams()
-        params.other_info = self.metadata["session_id"]
+        self._board_params(params)
         self.board = BoardShim(self.board_id, params)
         self.board.prepare_session()
         if json.loads(self.board.config_board("status"))["contract"] != 1:
             raise RuntimeError("Incompatible native batch contract")
-        self.board.config_board(json.dumps({"ecg_rate": self.ecg_rate, "acc_rate": self.acc_rate or 104}))
+        self.board.config_board(json.dumps({"ecg_rate": self.ecg_rate, "acc_rate": self._board_acc_rate()}))
         for key in self.streams:
             self.board.add_streamer(f"file://{self.path / (key + '.tsv')}:w", PRESETS[key])
         self.board.start_stream(max(1024, self.ecg_rate * 30, (self.acc_rate or 0) * 30))
+
+    def _board_params(self, params) -> None:
+        params.other_info = self.metadata["session_id"]
+
+    def _board_acc_rate(self) -> int:
+        return self.acc_rate or 104
 
     def _close_opening(self) -> None:
         if self.board is not None and self.board.is_prepared():

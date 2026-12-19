@@ -1,16 +1,17 @@
 #pragma once
 
-#include "board.h"
+#include "ble_lib_board.h"
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 
 // Checked native-word intake; device acquisition may supply these same frames.
-class CheckedBoard : public Board
+class CheckedBoard : public BLELibBoard
 {
 protected:
     const bool polar;
+    std::mutex intake_mutex;
     bool prepared = false;
     bool streaming = false;
     std::array<uint64_t, 2> samples {};
@@ -19,8 +20,9 @@ protected:
 
 public:
     const int rows;
-    explicit CheckedBoard (BrainFlowInputParams params, bool is_polar = false)
-        : Board (is_polar ? 1002 : 1001, params), polar (is_polar), rows (is_polar ? 23 : 19) {}
+    explicit CheckedBoard (BrainFlowInputParams params, bool is_polar = false, int identity = 0)
+        : BLELibBoard (identity ? identity : (is_polar ? 1002 : 1001), params),
+          polar (is_polar), rows (is_polar ? 23 : 19) {}
     ~CheckedBoard () override { release_session (); }
 
     int prepare_session () override
@@ -58,6 +60,7 @@ public:
 
     int config_board (std::string config, std::string &response) override
     {
+        std::lock_guard<std::mutex> guard (intake_mutex);
         if (config == "status")
         {
             response = json {{"contract", 1}, {"samples", samples}, {"batches", batches},
@@ -68,6 +71,8 @@ public:
         try
         {
             json settings = json::parse (config);
+            if (!settings.at ("ecg_rate").is_number_integer () ||
+                !settings.at ("acc_rate").is_number_integer ()) return 13;
             int ecg = settings.at ("ecg_rate").get<int> ();
             int acc = settings.at ("acc_rate").get<int> ();
             if (ecg < 1 || ecg > 65535 || acc < 1 || acc > 65535) return 13;
@@ -81,6 +86,7 @@ public:
 
     int config_board_with_bytes (const char *bytes, int length) override
     {
+        std::lock_guard<std::mutex> guard (intake_mutex);
         if (!streaming) return 11;
         if (length < 8) return 13;
         uint32_t preset, count;

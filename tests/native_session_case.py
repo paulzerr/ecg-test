@@ -1,0 +1,91 @@
+"""Subprocess driver exercise with a private test-only SimpleBLE library."""
+import asyncio
+import json
+from pathlib import Path
+import sys
+import time
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import brainflow.board_shim as shim
+library_root,folder,mode=sys.argv[1:]
+shim.files=lambda _:Path(library_root)
+shim.BoardShim.disable_board_logger()
+from ecg_recorder.native_session import NativeMovesenseSession
+from ecg_recorder.brainflow_format import file_batches
+
+async def main():
+    s=NativeMovesenseSession('fixture',output=Path(folder),logs=mode in ('good','fragmented'),
+        acc_rate=None if mode=='ecgonly' else 104,stall_seconds=.25 if mode=='silentacc' else 10,
+        queue_batches=1 if mode=='flood' else 8192)
+    s.source.provenance='SIMULATED'
+    await s.start()
+    caught=None;started=time.monotonic()
+    try:
+        if mode in ('good','fragmented','ecgonly'):
+            await s.wait_ready(4);await asyncio.sleep(.2)
+        elif mode=='disconnect':
+            async with asyncio.timeout(7):
+                while len(s.segments)<2 or not s._ever_recorded:
+                    if s.task.done():raise RuntimeError(s.error)
+                    await asyncio.sleep(.02)
+            await asyncio.sleep(.2)
+        elif mode=='silentacc':
+            await asyncio.sleep(2.9)
+            assert not s._ever_recorded
+        elif mode in ('absent','write_fail'):
+            await asyncio.sleep(.25)
+        else:
+            async with asyncio.timeout(4):await s.wait()
+    except Exception as error:caught=f'{type(error).__name__}: {error}'
+    finally:await asyncio.gather(s.stop(),s.stop())
+    checked=await s.check()
+    account=s.accounting()
+    normal=mode in ('good','fragmented','ecgonly','disconnect')
+    if normal:
+        assert caught is None,caught
+        assert checked['driver_to_file']=='PASS',checked
+        assert s.state=='stopped',account
+        assert not any(account['rejected'].values()),account
+        assert account['queued_batches']==0,account
+        if mode=='disconnect':assert len(s.segments)>=2,s.segments
+        if mode in ('good','fragmented'):
+            assert account['diagnostics']['complete'],account
+            records=[json.loads(line) for line in (s.path/'debug.jsonl').read_text().splitlines()]
+            assert any(r['kind']=='command' for r in records)
+            assert any(r['kind']=='notification' for r in records)
+            wire={'ecg':[],'acc':[]};pending={}
+            for record in records:
+                if record['kind']!='notification':continue
+                raw=bytes.fromhex(record['raw'])
+                if raw[0] not in (2,3):continue
+                key='ecg' if len(raw)==70 or raw[1]==6 else 'acc'
+                if raw[0]==2:
+                    body=raw[2:];mono=record['monotonic_ns'];utc=record['utc_ns']
+                else:
+                    previous,mono,utc=pending.pop(raw[1]);body=previous+raw[2:]
+                expected=68 if key=='ecg' else 100
+                if len(body)<expected:
+                    pending[raw[1]]=(body,mono,utc);continue
+                wire[key].append((raw[1:2]+body[:4],body[4:],mono,utc))
+        for key in s.streams:
+            actual=list(file_batches(s.path/f'{key}.tsv',key))
+            assert len(actual)==account['accepted'][key]['batches']
+            for index,(batch,*_) in enumerate(actual):
+                if key=='ecg':
+                    n=((batch.device_timestamp-1000)*4+124)//125
+                    values=[int.from_bytes(batch.data[i:i+4],'little',signed=True) for i in range(0,64,4)]
+                    assert values==list(range(n*16-1024,n*16-1008)),values
+                else:assert batch.data==bytes.fromhex('000000803412c07f5634123f')*8
+                if mode in ('good','fragmented'):
+                    assert (batch.protocol,batch.data,batch.monotonic_ns,batch.utc_ns)==wire[key][index]
+    else:
+        assert s.state=='failed',account
+        assert checked['completion']=='failed',checked
+        if mode=='silentacc':assert not s._ever_recorded
+        if mode=='flood':assert 'exhausted' in s.error,account
+    result={'case':mode,'session':str(s.path),'state':s.state,'error':s.error,'caught':caught,
+            'assessment':checked,'accounting':account,'segments':s.segments,'attempts':s.attempts,
+            'wall_s':time.monotonic()-started}
+    Path(folder,'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    print(json.dumps({'case':mode,'state':s.state,'result':'PASS'}))
+
+asyncio.run(main())
