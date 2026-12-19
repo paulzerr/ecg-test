@@ -15,6 +15,7 @@ brainflow = ["brainflow==5.24.0"]
 [project.scripts]
 ecg-record = "ecg_recorder.cli:main"
 movesense-record = "ecg_recorder.brainflow_cli:main"
+ecg-brainflow-record = "ecg_recorder.brainflow_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["ecg_recorder*"]

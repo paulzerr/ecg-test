@@ -126,3 +126,37 @@ A 30-second replay at the original arrival pace produced 4.30 MB of text at
 ECG512 + ACC104 (15,360 ECG samples and 3,008 acceleration vectors), approximately
 0.52 GB/hour at that profile. This includes redundant per-frame timing/raw-word
 columns. It is an extrapolation from that replay, not an overnight measurement.
+
+## Polar H10 through the same Python recorder
+
+```bash
+ecg-brainflow-record --family polar --sensor H10_SERIAL --ecg-rate 130 --acc-rate 25 --seconds 60
+```
+
+`PolarSession` has the same `start()`, `wait_ready()`, `stop()` and `check()` API.
+Its defaults are ECG130 and ACC25. Rates/resolution are checked against the PMD
+settings returned by the sensor. Only raw H10 ECG and 16-bit, three-axis ACC are
+accepted; unsupported/compressed encodings fail explicitly.
+
+Private board 1002 uses 23 columns: the first 19 retain the same roles as the
+Movesense format, with column 7 holding device nanoseconds low32 and column 12 the
+PMD frame type. Columns 19–22 store timestamp high32 and the entire 10-byte PMD
+header in three integer words. ECG remains signed 24-bit microvolts and ACC signed
+16-bit milli-g. All original native bytes, uint64 device timestamps and host
+nanosecond clocks survive the stock text writer exactly.
+
+Polar anchors the **last** sample of each batch. Continuity checks use the next
+batch's count, including variable-length batches. Its original epoch-2000 PMD
+clock is preserved but its mapping to real time remains unverified. It is not
+silently treated as Movesense uptime or used as a trusted wall clock.
+
+Before Polar measurements start, the source saves original notification settings,
+identity, capabilities and PMD measurement status, plus exact START/STOP packets.
+It refuses to replace an already-active requested measurement. If the device
+cannot report the original measurement status, evidence-enabled acquisition stops
+before measurement START; do not infer a stopped original state. Complete this
+compatibility check on the actual H10 firmware before claiming physical support.
+
+The Polar tests use native BrainFlow and its unchanged file writer, with generated
+PMD inputs and existing protocol fixtures. They establish software behavior, not
+physical H10 qualification. No H10 was available for a live test in this round.

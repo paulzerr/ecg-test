@@ -119,6 +119,18 @@ class BleSource:
                                                                               self.motion_channels)
                 else:
                     link = polar.PmdLink(client, emit, trace=self.trace)
+                    if self.evidence_folder:
+                        self.evidence_folder.mkdir(parents=True, exist_ok=True)
+                        original = {}
+                        for uuid in (polar.CONTROL, polar.DATA):
+                            descriptor = next(d for d in client.services.get_characteristic(uuid).descriptors
+                                              if d.uuid.startswith("00002902"))
+                            original[uuid] = {"handle": descriptor.handle,
+                                "value_hex": bytes(await client.read_gatt_descriptor(descriptor.handle)).hex()}
+                        snapshot = self.evidence_folder / f"polar-notifications-before-{time.time_ns()}.json"
+                        await asyncio.to_thread(atomic_json, snapshot, {"address": address,
+                            "original": original, "planned": {polar.CONTROL: "notify/indicate", polar.DATA: "notify"}})
+                        print(f"Saved {snapshot}; will enable Polar control/data notifications", flush=True)
                     await client.start_notify(polar.CONTROL, link.control)
                     capabilities, subscriptions = await link.prepare(self.ecg_rate, self.motion_rate)
                     streams = link.streams
@@ -127,6 +139,17 @@ class BleSource:
                     identity = {"family": "polar", "serial": await read("2a25"), "model": await read("2a24"),
                                 "firmware": await read("2a26"), "capabilities": capabilities,
                                 "unavailable": {"gyro": "H10 PMD has no gyroscope", "magn": "H10 PMD has no magnetometer"}}
+                    if self.evidence_folder:
+                        # Do not stop or replace a measurement owned by another connection.
+                        status = await link.command(5, None)
+                        snapshot = self.evidence_folder / f"polar-sensor-before-{time.time_ns()}.json"
+                        plan = [{"start_hex": (bytes([2, kind]) + payload).hex(),
+                                 "stop_hex": bytes([3, kind]).hex()} for kind, payload in subscriptions]
+                        await asyncio.to_thread(atomic_json, snapshot, {"identity": identity,
+                            "original_measurement_status_hex": status.hex(), "planned_commands": plan})
+                        if any((value & 0x3f) in {kind for kind, _ in subscriptions} and value & 0xc0 for value in status):
+                            raise ValueError("Requested Polar measurement is already active; refusing to replace it")
+                        print(f"Saved {snapshot}; will start requested Polar measurements", flush=True)
                 if expected and identity["serial"] != expected:
                     if not self.pinned and not self.selection:
                         self.address = None

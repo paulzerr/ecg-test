@@ -1,4 +1,4 @@
-"""Record Movesense ECG + acceleration directly through BrainFlow.
+"""Record Movesense or Polar ECG + acceleration directly through BrainFlow.
 
     python -m examples.record_movesense_brainflow --sensor 234130000644 --seconds 60
 """
@@ -10,20 +10,26 @@ from pathlib import Path
 import signal
 import time
 
-from ecg_recorder.brainflow_session import MovesenseSession
+from ecg_recorder.brainflow_session import MovesenseSession, PolarSession
 from ecg_recorder.brainflow_format import check_brainflow_session
 
 
 async def record(sensor: str | None, seconds: float | None = None, *,
-                 ecg_rate: int = 512, acc_rate: int | None = 104,
-                 output: Path = Path("recordings"), diagnostics: bool = False) -> Path:
+                 ecg_rate: int | None = None, acc_rate: int | None | str = "default",
+                 output: Path = Path("recordings"), diagnostics: bool = False,
+                 family: str = "movesense") -> Path:
     if seconds is not None and seconds <= 0:
         raise ValueError("Positive duration required")
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stopped.set)
-    session = MovesenseSession(sensor, output, ecg_rate=ecg_rate, acc_rate=acc_rate, logs=diagnostics)
+    if family not in ("movesense", "polar"):
+        raise ValueError("Unknown sensor family")
+    ecg_rate = ecg_rate if ecg_rate is not None else (130 if family == "polar" else 512)
+    acc_rate = (25 if family == "polar" else 104) if acc_rate == "default" else acc_rate
+    constructor = PolarSession if family == "polar" else MovesenseSession
+    session = constructor(sensor, output, ecg_rate=ecg_rate, acc_rate=acc_rate, logs=diagnostics)
     failure = None
     try:
         await session.start()
@@ -60,9 +66,10 @@ async def record(sensor: str | None, seconds: float | None = None, *,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sensor", help="Serial, advertised name or Bluetooth address")
+    parser.add_argument("--family", choices=("movesense", "polar"), default="movesense")
     parser.add_argument("--seconds", type=float, help="Duration after fresh file output; omit to record until Ctrl-C")
-    parser.add_argument("--ecg-rate", type=int, default=512)
-    parser.add_argument("--acc-rate", type=int, default=104, help="Nominal rate; 0 disables acceleration")
+    parser.add_argument("--ecg-rate", type=int, help="Default: Movesense 512, Polar 130")
+    parser.add_argument("--acc-rate", type=int, help="Default: Movesense 104, Polar 25; 0 disables acceleration")
     parser.add_argument("--output", type=Path, default=Path("recordings"))
     parser.add_argument("--diagnostics", action="store_true", help="Also record detailed protocol logs")
     parser.add_argument("--check", type=Path, metavar="SESSION", help="Only verify an existing recording")
@@ -75,7 +82,8 @@ def main() -> None:
     if not args.diagnostics:
         BoardShim.disable_board_logger()
     asyncio.run(record(args.sensor, args.seconds, ecg_rate=args.ecg_rate,
-                       acc_rate=args.acc_rate or None, output=args.output, diagnostics=args.diagnostics))
+                       acc_rate="default" if args.acc_rate is None else args.acc_rate or None,
+                       output=args.output, diagnostics=args.diagnostics, family=args.family))
 
 
 if __name__ == "__main__":

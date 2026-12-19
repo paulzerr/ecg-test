@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from .brainflow_format import (BOARD_ID, COLUMNS, PRESETS, check_brainflow_session,
+from .brainflow_format import (BOARD_ID, COLUMNS, POLAR_BOARD_ID, POLAR_COLUMNS, PRESETS, check_brainflow_session,
                                encode_batch, fingerprint, visible_boundary)
 from .model import Batch, Stream
 from .sensor import BleSource
@@ -22,22 +22,28 @@ from .store import atomic_json, process_context, session_lock, sync_directory
 from .trace import DiagnosticLog
 
 
-class MovesenseSession:
+class BrainFlowSession:
     def __init__(self, sensor: str | None = None, output: Path = Path("recordings"), *,
                  ecg_rate: int = 512, acc_rate: int | None = 104, logs: bool = False,
                  queue_batches: int = 8192, stall_seconds: float = 10,
                  retry_seconds: float = 1, stop_seconds: float = 30,
-                 settings_path: Path | None = Path(".ecg-settings.json"), source=None):
+                 settings_path: Path | None = Path(".ecg-settings.json"), source=None, sensor_family: str = "movesense"):
         if (type(ecg_rate) is not int or not 1 <= ecg_rate <= 65535
                 or (acc_rate is not None and (type(acc_rate) is not int or not 1 <= acc_rate <= 65535))
                 or queue_batches < 1 or min(stall_seconds, stop_seconds) <= 0 or retry_seconds < 0):
             raise ValueError("Invalid recording settings")
+        if sensor_family not in ("movesense", "polar"):
+            raise ValueError("Unknown sensor family")
+        self.sensor_family = sensor_family
+        polar = sensor_family == "polar"
+        self.board_id = POLAR_BOARD_ID if polar else BOARD_ID
+        self.columns = POLAR_COLUMNS if polar else COLUMNS
         self.output, self.logs = Path(output), logs
         self.ecg_rate, self.acc_rate = ecg_rate, acc_rate
-        self.streams = {"ecg": Stream(ecg_rate, "int32le", "ADC counts")}
+        self.streams = {"ecg": Stream(ecg_rate, "int24le" if polar else "int32le", "uV" if polar else "ADC counts")}
         if acc_rate is not None:
-            self.streams["acc"] = Stream(acc_rate, "float32le", "m/s^2", 3)
-        self.source = source or BleSource(sensor, sensor_family="movesense", ecg_rate=ecg_rate,
+            self.streams["acc"] = Stream(acc_rate, "int16le" if polar else "float32le", "millig" if polar else "m/s^2", 3)
+        self.source = source or BleSource(sensor, sensor_family=sensor_family, ecg_rate=ecg_rate,
             motion_rate=acc_rate, motion_channels=("acc",), settings_path=settings_path, scan_seconds=20)
         self.queue = queue.Queue(maxsize=queue_batches)
         self.stall_seconds, self.retry_seconds, self.stop_seconds = stall_seconds, retry_seconds, stop_seconds
@@ -69,21 +75,23 @@ class MovesenseSession:
         build_path = Path(brainflow.__file__).parent / "lib/movesense-build.json"
         if version("brainflow") != "5.24.0" or not build_path.exists():
             raise RuntimeError("Build the Movesense driver first: python brainflow_driver/build.py")
-        if BoardShim.get_num_rows(BOARD_ID) != len(COLUMNS):
+        if BoardShim.get_num_rows(self.board_id) != len(self.columns):
             raise RuntimeError("Incompatible Movesense BrainFlow driver")
         self.output.mkdir(parents=True, exist_ok=True)
-        name = f"{datetime.now().astimezone():%Y%m%dT%H%M%S%z}_movesense_{uuid.uuid4().hex[:8]}.brainflow"
+        name = f"{datetime.now().astimezone():%Y%m%dT%H%M%S%z}_{self.sensor_family}_{uuid.uuid4().hex[:8]}.brainflow"
         self.path = (self.output / name).resolve()
         self.path.mkdir()
         self._owner_lock = session_lock(self.path)
-        self.metadata = {"format": "movesense-brainflow-1", "session_id": str(uuid.uuid4()),
+        self.metadata = {"format": f"{self.sensor_family}-brainflow-1", "sensor_family": self.sensor_family, "session_id": str(uuid.uuid4()),
                          "host": process_context(), "provenance": self.source.provenance,
-                         "requested_sensor": self.source.label, "columns": COLUMNS,
+                         "requested_sensor": self.source.label, "columns": self.columns,
                          "streams": {key: asdict(value) for key, value in self.streams.items()},
                          "driver_build": json.loads(build_path.read_text()), "brainflow": version("brainflow"),
-                         "timestamp_channel": "host receipt UTC; device_ms is the first-sample batch anchor",
+                         "timestamp_channel": "host receipt UTC; original device anchor retained separately",
+                         "device_timestamp_anchor": "last sample" if self.sensor_family == "polar" else "first sample",
+                         "device_timestamp_trust": "PMD original; epoch mapping unverified" if self.sensor_family == "polar" else "original uptime milliseconds",
                          "batch_index": "assigned by this host; not a device packet counter",
-                         "ecg_units": "ADC counts; no independently verified voltage scale",
+                         "ecg_units": self.streams["ecg"].units,
                          "raw_words": "original int32/float32 bits; authoritative for exact reconstruction",
                          "periodic_fsync": False}
         atomic_json(self.path / "metadata.json", self.metadata)
@@ -94,7 +102,7 @@ class MovesenseSession:
             self.source.evidence_folder = self.path / "device-before"
         params = BrainFlowInputParams()
         params.other_info = self.metadata["session_id"]
-        self.board = BoardShim(BOARD_ID, params)
+        self.board = BoardShim(self.board_id, params)
         self.board.prepare_session()
         if json.loads(self.board.config_board("status"))["contract"] != 1:
             raise RuntimeError("Incompatible native batch contract")
@@ -111,7 +119,7 @@ class MovesenseSession:
         if self._owner_lock:
             self._owner_lock.close()
 
-    async def start(self) -> "MovesenseSession":
+    async def start(self) -> "BrainFlowSession":
         async with self._lifecycle:
             if self.task:
                 return self
@@ -142,8 +150,8 @@ class MovesenseSession:
                 if self.error:
                     raise ValueError(self.error)
                 batch.validate(self.streams)
-                if len(batch.protocol) != 5:
-                    raise ValueError("Missing original GSP reference/anchor")
+                if len(batch.protocol) != (10 if self.sensor_family == "polar" else 5):
+                    raise ValueError("Missing original protocol header")
                 index, number = self.accepted[batch.stream], self.batches[batch.stream]
                 material = fingerprint(batch, index, number, generation)
                 self.queue.put_nowait((batch, index, number, generation))
@@ -359,3 +367,15 @@ class MovesenseSession:
         result["final_file_sync"] = "PASS"
         await asyncio.to_thread(atomic_json, self.path / "assessment.json", result)
         return result
+
+
+class MovesenseSession(BrainFlowSession):
+    """Movesense ECG512 + ACC104 by default."""
+
+
+class PolarSession(BrainFlowSession):
+    """Polar H10 PMD ECG130 + ACC25 by default; values remain uV and milli-g."""
+    def __init__(self, sensor: str | None = None, output: Path = Path("recordings"), *,
+                 ecg_rate: int = 130, acc_rate: int | None = 25, **settings):
+        super().__init__(sensor, output, ecg_rate=ecg_rate, acc_rate=acc_rate,
+                         sensor_family="polar", **settings)

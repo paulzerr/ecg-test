@@ -54,19 +54,30 @@ class PmdLink:
         self.lock = asyncio.Lock()
         self.failure = asyncio.get_running_loop().create_future()
         self.streams = {}
+        self.parameters = bytearray()
 
     def control(self, sender, raw: bytearray) -> None:
         packet = bytes(raw)
         if self.trace:
             self.trace.emit("control_response", source="pmd", raw=packet)
+        requested = ({0} if "ecg" in self.streams else set()) | ({2} if "acc" in self.streams else set())
+        if packet[:1] == b"\x01" and any(kind in packet[1:] for kind in requested):
+            if not self.failure.done():
+                self.failure.set_result(ConnectionError("Polar ended a requested measurement"))
+            return
         if self.pending and not self.pending[2].done():
             code, kind, future = self.pending
-            if len(packet) < 5 or packet[:3] != bytes([0xf0, code, kind]):
+            if (len(packet) < 4 or packet[:2] != bytes([0xf0, code])
+                    or (kind is not None and packet[2] != kind)):
                 future.set_exception(ValueError("Unexpected PMD control response"))
-            elif packet[3] != 0 or packet[4] != 0:
-                future.set_exception(ValueError(f"PMD rejected command or fragmented settings: {packet.hex()}"))
+            elif packet[3] != 0:
+                future.set_exception(ValueError(f"PMD rejected command: {packet.hex()}"))
             else:
-                future.set_result(packet[5:])
+                self.parameters.extend(packet[5:])
+                if len(self.parameters) > 65536:
+                    future.set_exception(ValueError("PMD control reply exceeds limit"))
+                elif len(packet) < 5 or not packet[4]:
+                    future.set_result(bytes(self.parameters))
 
     def notify(self, sender, raw: bytearray) -> None:
         try:
@@ -78,12 +89,13 @@ class PmdLink:
             if not self.failure.done():
                 self.failure.set_result(error)
 
-    async def command(self, code: int, kind: int, payload: bytes = b"") -> bytes:
+    async def command(self, code: int, kind: int | None, payload: bytes = b"") -> bytes:
         async with self.lock:
             future = asyncio.get_running_loop().create_future()
             self.pending = (code, kind, future)
+            self.parameters = bytearray()
             try:
-                packet = bytes([code, kind]) + payload
+                packet = bytes([code]) + (bytes([kind]) if kind is not None else b"") + payload
                 if self.trace:
                     self.trace.emit("command", source="pmd", raw=packet)
                 await self.client.write_gatt_char(CONTROL, packet, response=True)
@@ -109,7 +121,12 @@ class PmdLink:
             chosen = {0: rate, 1: resolution}
             if kind == 2:
                 chosen[2] = max(offered[2])
-            payload = b"".join(bytes([key, 1]) + struct.pack("<H", value) for key, value in chosen.items())
+                if 4 in offered:
+                    if 3 not in offered[4]:
+                        raise ValueError("Polar ACC does not offer three channels")
+                    chosen[4] = 3
+            payload = b"".join(bytes([key, 1]) + int(value).to_bytes(1 if key == 4 else 2, "little")
+                               for key, value in chosen.items())
             streams["ecg" if kind == 0 else "acc"] = Stream(rate, "int24le" if kind == 0 else "int16le",
                                                            "uV" if kind == 0 else "millig", 1 if kind == 0 else 3)
             commands.append((kind, payload))

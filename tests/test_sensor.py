@@ -29,6 +29,7 @@ class Client:
         self.withhold_acc_ack = False
         self.fail_stop = False
         self.withhold_stop_ack = False
+        self.measurement_status = b"\x00\x02"
 
     async def __aenter__(self):
         if self.stale_disconnect:
@@ -51,11 +52,14 @@ class Client:
 
     async def write_gatt_char(self, uuid, packet, response):
         self.commands.append(bytes(packet))
-        code, kind = packet[:2]
+        code = packet[0]
+        kind = packet[1] if len(packet) > 1 else 255
         if uuid == polar.CONTROL:
             status, payload = 0, b""
             if code == 1:
                 payload = bytes.fromhex("0001820001010e00" if kind == 0 else "000119000101100002010800040103")
+            elif code == 5:
+                payload = self.measurement_status
             elif code == 2 and kind == 2:
                 if self.reject_acc:
                     status = 1
@@ -89,6 +93,36 @@ class SensorTests(unittest.IsolatedAsyncioTestCase):
     def connect(self, address, disconnected_callback, **kwargs):
         self.client.callback = disconnected_callback
         return self.client
+
+    async def test_polar_saves_original_status_and_notifications_before_start(self):
+        descriptor = SimpleNamespace(uuid="00002902-0000-1000-8000-00805f9b34fb", handle=7)
+        self.client.services = SimpleNamespace(get_characteristic=lambda _: SimpleNamespace(descriptors=[descriptor]))
+        self.client.read_gatt_descriptor = AsyncMock(return_value=b"\0\0")
+        with tempfile.TemporaryDirectory() as output:
+            source = self.source("polar")
+            source.evidence_folder = Path(output)
+            with patch("ecg_recorder.sensor.BleakClient", self.connect):
+                task = asyncio.create_task(source.run(lambda _: None, self.ready))
+                await asyncio.wait_for(self.client.started.wait(), 2)
+                snapshot = json.loads(next(Path(output).glob("polar-sensor-before-*.json")).read_text())
+                self.assertEqual(snapshot["original_measurement_status_hex"], "0002")
+                self.assertEqual(len(snapshot["planned_commands"]), 2)
+                self.assertEqual(self.client.commands[2], b"\x05")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+    async def test_polar_refuses_to_replace_an_active_measurement(self):
+        descriptor = SimpleNamespace(uuid="00002902-0000-1000-8000-00805f9b34fb", handle=7)
+        self.client.services = SimpleNamespace(get_characteristic=lambda _: SimpleNamespace(descriptors=[descriptor]))
+        self.client.read_gatt_descriptor = AsyncMock(return_value=b"\0\0")
+        self.client.measurement_status = b"\x40\x02"
+        with tempfile.TemporaryDirectory() as output:
+            source = self.source("polar")
+            source.evidence_folder = Path(output)
+            with patch("ecg_recorder.sensor.BleakClient", self.connect), self.assertRaisesRegex(ValueError, "already active"):
+                await source.run(lambda _: None, self.ready)
+        self.assertFalse(any(packet[0] == 2 for packet in self.client.commands))
 
     async def test_discovered_device_is_reused_without_an_implicit_second_scan(self):
         device = SimpleNamespace(address="test", name="Movesense ABC123")

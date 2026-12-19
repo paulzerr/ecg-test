@@ -187,3 +187,20 @@ loss-free. Recording/check failures exit 1; an incomplete qualification exits 2.
 See [FORMAT.md](FORMAT.md), [engineering decisions](docs/ENGINEERING.md) and
 [validation status](docs/VALIDATION.md). Current recording requirements supersede
 older packaging/export suggestions in [the blueprint](RECORDING_BLUEPRINT.md).
+
+Polar H10 also uses the checked BrainFlow session API:
+
+```python
+from ecg_recorder import PolarSession
+
+session = await PolarSession("H10_SERIAL", ecg_rate=130, acc_rate=25).start()
+try:
+    await session.wait_ready()
+    await asyncio.sleep(60)
+finally:
+    await session.stop()
+assessment = await session.check()
+```
+
+CLI: `ecg-brainflow-record --family polar --sensor H10_SERIAL --seconds 60`.
+See [device formats and qualification limits](brainflow_driver/README.md).

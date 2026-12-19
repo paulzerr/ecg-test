@@ -48,26 +48,33 @@ def main() -> None:
         with tarfile.open(fileobj=io.BytesIO(archive)) as files:
             files.extractall(source, filter="data")
     header = Path(__file__).with_name("movesense_board.h")
-    shutil.copy2(header, source / "src/board_controller/inc/movesense_board.h")
+    headers = [header, header.with_name("checked_board.h"), header.with_name("polar_board.h")]
+    for file in headers:
+        shutil.copy2(file, source / "src/board_controller/inc" / file.name)
     controller = source / "src/board_controller/board_controller.cpp"
     original = subprocess.check_output(["git", "-C", str(upstream), "show",
                                        f"{COMMIT}:src/board_controller/board_controller.cpp"]).decode()
-    controller.write_text(original.replace('#include "board.h"', '#include "board.h"\n#include "movesense_board.h"')
+    controller.write_text(original.replace('#include "board.h"', '#include "board.h"\n#include "movesense_board.h"\n#include "polar_board.h"')
                           .replace("case BoardIds::PLAYBACK_FILE_BOARD:",
                                    "case static_cast<BoardIds> (1001):\n"
                                    "            board = std::make_shared<MovesenseBoard> (params);\n"
+                                   "            break;\n        case static_cast<BoardIds> (1002):\n"
+                                   "            board = std::make_shared<PolarBoard> (params);\n"
                                    "            break;\n        case BoardIds::PLAYBACK_FILE_BOARD:"))
     description = source / "src/board_controller/brainflow_boards.cpp"
     original = subprocess.check_output(["git", "-C", str(upstream), "show",
                                        f"{COMMIT}:src/board_controller/brainflow_boards.cpp"]).decode()
     additions = ""
-    for preset, rate, channels in [("default", 512, '"ecg_channels", {1}'),
-                                    ("auxiliary", 104, '"accel_channels", {1, 2, 3}')]:
-        additions += f'''    brainflow_boards_json["boards"]["1001"]["{preset}"] = {{
-        {{"name", "MovesenseHost"}}, {{"sampling_rate", {rate}}},
+    for board_id, name, rates, rows in [(1001, "MovesenseHost", (512, 104), 19),
+                                        (1002, "PolarH10Host", (130, 25), 23)]:
+      for preset, rate, channels in [("default", rates[0], '"ecg_channels", {1}'),
+                                      ("auxiliary", rates[1], '"accel_channels", {1, 2, 3}')]:
+        others = ",".join(str(i) for i in [*range(4,17), *range(19,rows)])
+        additions += f'''    brainflow_boards_json["boards"]["{board_id}"]["{preset}"] = {{
+        {{"name", "{name}"}}, {{"sampling_rate", {rate}}},
         {{"package_num_channel", 0}}, {{{channels}}},
-        {{"other_channels", {{4,5,6,7,8,9,10,11,12,13,14,15,16}}}},
-        {{"timestamp_channel", 17}}, {{"marker_channel", 18}}, {{"num_rows", 19}}}};
+        {{"other_channels", {{{others}}}}},
+        {{"timestamp_channel", 17}}, {{"marker_channel", 18}}, {{"num_rows", {rows}}}}};
 '''
     anchor = "}\n\nBrainFlowBoards boards_struct;"
     if original.count(anchor) != 1:
@@ -89,6 +96,8 @@ def main() -> None:
     (destination.parent / "movesense-build.json").write_text(json.dumps({
         "upstream_commit": COMMIT, "brainflow": VERSION, "board_id": 1001,
         "driver_sha256": hashlib.sha256(header.read_bytes()).hexdigest(),
+        "driver_files": {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in headers},
+        "board_ids": {"movesense": 1001, "polar": 1002},
         "library_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
     }, indent=2) + "\n")
     print(f"Installed Movesense BrainFlow driver into {destination}")
