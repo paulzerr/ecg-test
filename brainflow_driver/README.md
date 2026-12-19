@@ -230,6 +230,8 @@ the native board's acquisition state alone does not establish file progress.
 Native `prepare_session()` validates local options; discovery/connection happens
 on the acquisition worker after `start_stream()`. This allows Stop during discovery
 or retry, but differs from drivers that complete connection in `prepare_session()`.
+Discovery uses the Python path's 20-second scan window. Stop during a scan waits
+for that scan to finish, within the session's default 30-second Stop deadline.
 Stop fences input, closes the BLE connection and drains accepted batches before
 closing files. The session imposes a Stop deadline and does not declare blocked
 native writes closed. There is no periodic fsync guarantee from the stock writer.

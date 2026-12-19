@@ -197,7 +197,7 @@ class MovesenseNativeBoard : public CheckedBoard
         if (size_t (adapter_index) >= simpleble_adapter_get_count ()) throw TransportError ("No selected Bluetooth adapter");
         adapter = simpleble_adapter_get_handle (adapter_index);
         if (!adapter) throw TransportError ("Bluetooth adapter unavailable");
-        if (simpleble_adapter_scan_for (adapter,3000) != SIMPLEBLE_SUCCESS) throw TransportError ("Bluetooth scan failed");
+        if (simpleble_adapter_scan_for (adapter,20000) != SIMPLEBLE_SUCCESS) throw TransportError ("Bluetooth scan failed");
         for (size_t i = 0; i < simpleble_adapter_scan_get_results_count (adapter); ++i)
         {
             auto candidate = simpleble_adapter_scan_get_results_handle (adapter,i);
