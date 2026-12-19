@@ -110,6 +110,46 @@ class BrainFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["upstream_sample_loss"], "UNKNOWN")
         self.assertFalse((session.path / "debug.jsonl").exists())
 
+    async def test_public_check_refuses_an_active_writer(self):
+        session = await self.start_session()
+        await session.wait_ready(4)
+        with self.assertRaisesRegex(RuntimeError, "active writer"):
+            await asyncio.to_thread(check_brainflow_session, session.path)
+        await session.stop()
+        self.assertIsNone(session.board)
+        self.assertEqual(check_brainflow_session(session.path)["driver_to_file"], "PASS")
+
+    async def test_concurrent_checks_persist_one_consistent_result(self):
+        _, session, _ = await self.capture()
+        results = await asyncio.gather(session.check(), session.check())
+        self.assertTrue(all(result["driver_to_file"] == "PASS" for result in results))
+        self.assertEqual(json.loads((session.path / "assessment.json").read_text()), results[-1])
+
+    async def test_failed_release_keeps_ownership_and_refuses_file_verification(self):
+        session = await self.start_session()
+        await session.wait_ready(4)
+        board = session.board
+        try:
+            with patch.object(board, "release_session", side_effect=RuntimeError("close failed")):
+                await session.stop()
+            self.assertIn("close failed", session.error)
+            with self.assertRaisesRegex(RuntimeError, "Stop and close"):
+                await session.check()
+            with self.assertRaisesRegex(RuntimeError, "active writer"):
+                check_brainflow_session(session.path)
+        finally:
+            board.release_session()
+            session.board = None
+            session._owner_lock.close()
+
+    async def test_invalid_settings_fail_before_opening_files(self):
+        for options in ({"queue_batches": .5}, {"queue_batches": True}, {"queue_batches": 1000001},
+                        {"stall_seconds": float("nan")}, {"stop_seconds": float("inf")},
+                        {"retry_seconds": float("nan")}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                MovesenseSession(output=Path(self.folder.name), **options)
+        self.assertEqual(list(Path(self.folder.name).iterdir()), [])
+
     async def test_ecg_only_and_large_burst(self):
         _, _, result = await self.capture(packets=1000, acc=False)
         self.assertEqual(result["driver_to_file"], "PASS", result)

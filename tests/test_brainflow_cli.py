@@ -91,3 +91,24 @@ class BrainFlowCliTests(unittest.IsolatedAsyncioTestCase):
         for timeout in (0, -1, float("nan"), float("inf")):
             with self.subTest(timeout=timeout), self.assertRaisesRegex(ValueError, "Startup timeout"):
                 await cli.record("fixture", startup_timeout=timeout)
+
+    async def test_invalid_arguments_never_install_signal_handlers(self):
+        for options in ({"seconds": float("nan")}, {"seconds": float("inf")},
+                        {"family": "unknown"}, {"transport": "unknown"}, {"ecg_rate": 0}):
+            with self.subTest(options=options), patch.object(cli, "asyncio") as runtime:
+                with self.assertRaises(ValueError):
+                    await cli.record("fixture", **options)
+                runtime.get_running_loop.return_value.add_signal_handler.assert_not_called()
+
+    async def test_stop_failure_still_removes_signal_handlers(self):
+        from unittest.mock import AsyncMock
+        session = Session()
+        session.start = AsyncMock(side_effect=RuntimeError("opening failed"))
+        session.stop = AsyncMock(side_effect=RuntimeError("stop failed"))
+        loop = SimpleNamespace(add_signal_handler=lambda *_: None, remove_signal_handler=lambda sig: removed.append(sig))
+        removed = []
+        with (patch.object(cli, "MovesenseSession", return_value=session),
+              patch.object(cli.asyncio, "get_running_loop", return_value=loop),
+              self.assertRaisesRegex(RuntimeError, "opening failed; Stop failed: stop failed")):
+            await cli.record("fixture")
+        self.assertCountEqual(removed, (signal.SIGINT, signal.SIGTERM))

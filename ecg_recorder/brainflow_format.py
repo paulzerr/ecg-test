@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 
 from .model import Batch, Stream
+from .store import session_lock
 
 BOARD_ID = 1001
 POLAR_BOARD_ID = 1002
@@ -161,6 +162,11 @@ def visible_boundary(path: Path) -> dict | None:
 
 
 def check_brainflow_session(path: Path) -> dict:
+    with session_lock(Path(path)):
+        return _check_brainflow_session(Path(path))
+
+
+def _check_brainflow_session(path: Path) -> dict:
     """Compare saved native bytes AND metadata with independent driver hashes/totals."""
     path = Path(path)
     metadata = json.loads((path / "metadata.json").read_text())

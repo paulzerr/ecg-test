@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -30,7 +31,9 @@ class BrainFlowSession:
                  settings_path: Path | None = Path(".ecg-settings.json"), source=None, sensor_family: str = "movesense"):
         if (type(ecg_rate) is not int or not 1 <= ecg_rate <= 65535
                 or (acc_rate is not None and (type(acc_rate) is not int or not 1 <= acc_rate <= 65535))
-                or queue_batches < 1 or min(stall_seconds, stop_seconds) <= 0 or retry_seconds < 0):
+                or type(queue_batches) is not int or not 1 <= queue_batches <= 1000000
+                or any(not math.isfinite(v) for v in (stall_seconds, stop_seconds, retry_seconds))
+                or min(stall_seconds, stop_seconds) <= 0 or retry_seconds < 0):
             raise ValueError("Invalid recording settings")
         if sensor_family not in ("movesense", "polar"):
             raise ValueError("Unknown sensor family")
@@ -117,9 +120,13 @@ class BrainFlowSession:
     def _board_acc_rate(self) -> int:
         return self.acc_rate or 104
 
+    def _fail(self, message: str) -> None:
+        self.error = f"{self.error}; {message}" if self.error else message
+
     def _close_opening(self) -> None:
         if self.board is not None and self.board.is_prepared():
             self.board.release_session()
+        self.board = None
         if self.trace:
             self.trace.close()
         if self._owner_lock:
@@ -135,10 +142,16 @@ class BrainFlowSession:
                 await asyncio.shield(opening)
             except BaseException as error:
                 self.state, self.error = "failed", f"Opening failed: {type(error).__name__}: {error}"
+                await asyncio.gather(opening, return_exceptions=True)
                 try:
-                    await opening
-                finally:
                     await asyncio.to_thread(self._close_opening)
+                except Exception as cleanup_error:
+                    self._fail(f"Opening cleanup failed: {cleanup_error}")
+                if self.path:
+                    try:
+                        await asyncio.to_thread(atomic_json, self.path / "completion.json", self.accounting())
+                    except OSError as save_error:
+                        self._fail(f"Could not save opening failure: {save_error}")
                 raise
             self.desired, self.state = True, "connecting"
             self.writer = threading.Thread(target=self._write, name="movesense-brainflow", daemon=True)
@@ -193,13 +206,14 @@ class BrainFlowSession:
                 self.board.stop_stream()
                 self.native = json.loads(self.board.config_board("status"))
             except Exception as error:
-                self.error = f"BrainFlow Stop failure: {error}"
+                self._fail(f"BrainFlow Stop failure: {error}")
             finally:
                 try:
                     self.board.release_session()  # Closes stock file streamers.
+                    self.board = None
                 except Exception as error:
-                    self.error = f"BrainFlow close failure: {error}"
-                if self._owner_lock:
+                    self._fail(f"BrainFlow close failure: {error}")
+                if self.board is None and self._owner_lock:
                     self._owner_lock.close()
 
     def _persist_segments(self) -> None:
@@ -216,8 +230,6 @@ class BrainFlowSession:
         if self.segments and any(identity.get(key) != self.segments[0]["identity"].get(key)
                                  for key in identity_fields):
             raise ValueError("Sensor identity/firmware changed during session")
-        if len(self.segments) >= 10000:
-            raise RuntimeError("Connection segment limit reached")
         self.segments.append({"generation": generation, "identity": identity,
                               "started_monotonic_ns": time.monotonic_ns(), "started_utc_ns": time.time_ns(),
                               "sample_start": dict(self.accepted), "sensor_boot_id": None})
@@ -283,8 +295,6 @@ class BrainFlowSession:
             while self.desired:
                 self.generation += 1
                 self.state = "reconnecting" if failures else "connecting"
-                if len(self.attempts) >= 10000:
-                    raise RuntimeError("Connection attempt limit reached")
                 self.attempts.append({"generation": self.generation, "started_monotonic_ns": time.monotonic_ns(),
                                       "started_utc_ns": time.time_ns()})
                 try:
@@ -347,10 +357,15 @@ class BrainFlowSession:
                     "verification": self.verification,
                     "high_water_batches": self.high_water, "stale_batches_fenced": self.stale_batches,
                     "ever_recorded": self._ever_recorded,
+                    "writer_closed": self.board is None and not (self.writer and self.writer.is_alive()),
                     "diagnostics": self.trace.status() if self.trace else {"requested": False}}
 
     async def check(self) -> dict:
-        if not self.task or not self.task.done() or (self.writer and self.writer.is_alive()):
+        async with self._lifecycle:
+            return await self._check_closed()
+
+    async def _check_closed(self) -> dict:
+        if not self.task or not self.task.done() or self.board is not None or (self.writer and self.writer.is_alive()):
             raise RuntimeError("Stop and close the recording before its full file check")
         def verify() -> dict:
             for key in self.streams:

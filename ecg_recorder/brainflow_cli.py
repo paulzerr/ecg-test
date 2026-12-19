@@ -21,14 +21,12 @@ async def record(sensor: str | None, seconds: float | None = None, *,
                  output: Path = Path("recordings"), diagnostics: bool = False,
                  family: str = "movesense", transport: str = "python",
                  startup_timeout: float | None = None) -> Path:
-    if seconds is not None and seconds <= 0:
-        raise ValueError("Positive duration required")
+    if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
+        raise ValueError("Duration must be a positive finite number")
     if startup_timeout is not None and (not math.isfinite(startup_timeout) or startup_timeout <= 0):
         raise ValueError("Startup timeout must be a positive finite number")
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stopped.set)
     if family not in ("movesense", "polar"):
         raise ValueError("Unknown sensor family")
     if transport not in ("python", "native") or (family == "polar" and transport == "native"):
@@ -38,7 +36,11 @@ async def record(sensor: str | None, seconds: float | None = None, *,
     constructor = PolarSession if family == "polar" else NativeMovesenseSession if transport == "native" else MovesenseSession
     session = constructor(sensor, output, ecg_rate=ecg_rate, acc_rate=acc_rate, logs=diagnostics)
     failure = None
+    handlers = []
     try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stopped.set)
+            handlers.append(sig)
         await session.start()
         print(f"Connecting; session: {session.path}", flush=True)
         ready_at = None
@@ -56,9 +58,15 @@ async def record(sensor: str | None, seconds: float | None = None, *,
     except Exception as error:
         failure = error
     finally:
-        await session.stop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.remove_signal_handler(sig)
+        try:
+            await session.stop()
+        except Exception as stop_error:
+            if failure:
+                raise RuntimeError(f"{failure}; Stop failed: {stop_error}") from failure
+            raise
+        finally:
+            for sig in handlers:
+                loop.remove_signal_handler(sig)
     if session.task is None:
         raise failure or RuntimeError("Recording could not be opened")
     result = await session.check()
