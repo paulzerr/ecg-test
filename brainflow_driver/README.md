@@ -257,3 +257,12 @@ No native real-sensor recording succeeded in this round: the Movesense was absen
 when native testing became available. The port is not a demonstrated fix for the
 previous physical ECG gaps. Real Movesense and H10 recordings, longer qualification,
 and Android builds remain required before production/reliability claims.
+
+## Android test app
+
+`build_android.py` stages the same driver separately, builds the Android native
+libraries and packages BrainFlow's Java API and BLE bridge. The minimal service
+based recorder and build/test commands are in [android/README.md](../android/README.md).
+Its direct files retain the same Movesense sample and timestamp contract.
+Physical Android Bluetooth and background qualification remain separate from
+compilation, emulator and desktop sensor tests.

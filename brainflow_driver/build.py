@@ -28,6 +28,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, help="Existing upstream git checkout; working changes are ignored")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--work-dir", type=Path, help="Separate staging/build directory")
+    parser.add_argument("--stage-only", action="store_true", help="Prepare patched source without building/installing")
     args = parser.parse_args()
     if sys.platform != "linux" or sys.byteorder != "little":
         raise RuntimeError("This installer currently supports little-endian Linux only")
@@ -37,8 +39,8 @@ def main() -> None:
     if version("brainflow") != VERSION:
         raise RuntimeError(f"Install brainflow=={VERSION} in this interpreter first")
     root = Path(__file__).resolve().parents[1]
-    work = root / ".brainflow-build"
-    work.mkdir(exist_ok=True)
+    work = args.work_dir.resolve() if args.work_dir else root / ".brainflow-build"
+    work.mkdir(exist_ok=True, parents=True)
     upstream = args.source.resolve() if args.source else work / "upstream"
     if not upstream.exists():
         subprocess.run(["git", "clone", "--depth", "1", "--branch", VERSION,
@@ -148,6 +150,9 @@ def main() -> None:
             "MOVESENSE_HOST_BOARD", "POLAR_H10_HOST_BOARD", "MOVESENSE_GSP_BOARD")
         addition = "\n".join(template.format(name, number) for name, number in zip(names, (1001, 1002, 1003)))
         write_source(source / path, original.replace(anchor, anchor + "\n" + addition))
+    if args.stage_only:
+        print(f"Staged Movesense BrainFlow source at {source}")
+        return
     build = work / "build"
     subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
                     f"-DBRAINFLOW_VERSION={VERSION}", "-DBRAINFLOW_COPY_TO_PACKAGE_DIRS=OFF",
