@@ -26,12 +26,13 @@ async def main():
     constructor=PipeSession if mode=='blockedwriter' else NativeMovesenseSession
     s=constructor('fixture',output=Path(folder),logs=mode in ('good','fragmented'),
         acc_rate=None if mode=='ecgonly' else 104,stall_seconds=.25 if mode=='silentacc' else 10,
-        queue_batches=1 if mode=='flood' else 8192,stop_seconds=.05 if mode=='blockedwriter' else 30)
+        queue_batches=1 if mode=='flood' else 8192,stop_seconds=.05 if mode=='blockedwriter' else 30,
+        scan_seconds=20 if mode=='absent' else .01)
     s.source.provenance='SIMULATED'
     await s.start()
     caught=None;started=time.monotonic()
     try:
-        if mode in ('good','fragmented','ecgonly'):
+        if mode in ('good','fragmented','ecgonly','disconnect_fail'):
             await s.wait_ready(4);await asyncio.sleep(.2)
         elif mode=='disconnect':
             async with asyncio.timeout(7):
@@ -42,7 +43,7 @@ async def main():
         elif mode=='silentacc':
             await asyncio.sleep(2.9)
             assert not s._ever_recorded
-        elif mode in ('absent','write_fail'):
+        elif mode in ('absent','serial_prefix','connect_fail','write_fail'):
             await asyncio.sleep(.25)
         elif mode=='blockedwriter':
             await asyncio.sleep(.7)
@@ -53,7 +54,23 @@ async def main():
         else:
             async with asyncio.timeout(4):await s.wait()
     except Exception as error:caught=f'{type(error).__name__}: {error}'
-    finally:await asyncio.gather(s.stop(),s.stop())
+    finally:
+        stop_started=time.monotonic()
+        await asyncio.gather(s.stop(),s.stop())
+        stop_seconds=time.monotonic()-stop_started
+    if mode in ('absent','serial_prefix'):
+        assert stop_seconds<1,stop_seconds
+        assert not Path(folder,'commands.log').exists()
+    if mode=='connect_fail':
+        assert any('org.bluez.Error.Failed: fixture connection rejected' in a.get('reason','') for a in s.attempts),s.attempts
+    if mode=='already_connected':
+        assert not Path(folder,'commands.log').exists()
+        assert s.attempts[-1]['cleanup']['disconnected'] is None,s.attempts
+        assert s.attempts[-1]['cleanup']['connection_attempted'] is False,s.attempts
+    if mode=='disconnect_fail':
+        assert 'disconnect could not be confirmed' in s.error,s.error
+        assert s.attempts[-1]['cleanup']['disconnected'] is False,s.attempts
+        assert s.attempts[-1]['cleanup']['errors'],s.attempts
     if mode=='blockedwriter':
         assert s.writer.is_alive()
         assert 'Stop deadline' in s.error,s.error
@@ -117,7 +134,7 @@ async def main():
         if mode=='flood':assert 'exhausted' in s.error,account
     result={'case':mode,'session':str(s.path),'state':s.state,'error':s.error,'caught':caught,
             'assessment':checked,'accounting':account,'segments':s.segments,'attempts':s.attempts,
-            'wall_s':time.monotonic()-started}
+            'wall_s':time.monotonic()-started,'stop_seconds':stop_seconds}
     Path(folder,'result.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps({'case':mode,'state':s.state,'result':'PASS'}))
 

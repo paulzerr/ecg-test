@@ -20,7 +20,7 @@ timestamps and values are retained. The API does not silently change rates.
 
 There is no UDP bridge or second measurement recorder. Board 1001 requires the
 Python BLE frontend. Board 1003 owns the complete native GSP acquisition path and can be called through BrainFlow's other bindings. The
-Android library build and physical Android qualification remain later work.
+[Android test app](../android/README.md) shares this driver. Physical Android qualification remains outstanding.
 
 Manual startup has no automatic overall deadline. Temporary discovery/connection
 failures keep retrying until Stop; explicit fatal errors still end the session.
@@ -38,18 +38,28 @@ python brainflow_driver/build.py
 
 Use a project virtual environment. The build downloads upstream tag 5.24.0,
 checks commit `915009afb0a0ea41095dc9cf90e28a99bef8c38f`, adds the board header,
-registration and description, builds BoardController, then installs that library
+registration and description, builds BoardController and SimpleBLE, then installs those libraries
 into this interpreter's BrainFlow package. It adds the three private board enum
 names to the pinned Python binding. It also registers their IDs in the staged C++, Java, C#, TypeScript, MATLAB, Julia, Swift
 and Rust bindings; R uses the Python binding. No per-language protocol rewrite is
 needed. Only the Linux/Python installation is built and software-tested here.
 Build products and downloaded source stay in ignored `.brainflow-build/`.
+Building Linux SimpleBLE also requires system D-Bus development headers and
+`pkg-config`. The build uses the system D-Bus library rather than Conda's copy.
 
 `--source references/brainflow-evaluation/source` reuses a downloaded git checkout;
 its working changes are ignored. `--jobs N` controls compilation parallelism.
 Reinstalling the BrainFlow wheel requires rebuilding/reinstalling this board.
-Other optional native vendor/BLE backends are disabled in this minimal build;
-support for those boards is not claimed by this build configuration.
+Optional vendor SDKs are disabled in this build. Other BrainFlow boards have not
+been qualified with this build configuration.
+
+Linux discovery explicitly requests Bluetooth LE advertisements. After a
+cancellable 20-second scan it matches the exact selected sensor and retries if it
+is not found. `NativeMovesenseSession(scan_seconds=...)` can set this per-attempt
+scan duration. Connection failures retain the underlying SimpleBLE/OS error in
+`attempts.json`; cleanup records whether disconnection was confirmed. A sensor
+already connected before this driver's attempt is not taken over. The installed
+build manifest fingerprints both native libraries.
 
 ## Files and timing
 
@@ -111,6 +121,9 @@ data. Neither recovers unwritten samples. There is no periodic fsync guarantee
 during acquisition, no automatic process-restart resume and no claim of an
 exact crash-loss bound. A writer that exceeds its Stop deadline is not declared
 closed or safe to check. Normal and diagnostic recording use the same data path.
+The public file checker also refuses sessions with an active writer. Failed file
+release retains ownership until the resources are closed. There is no fixed
+connection-attempt or connection-segment count at which recording gives up.
 
 Timing results include device interval ranges, nominal-rate residuals and observed
 rates by connection segment. Physical recordings also compare device elapsed time
@@ -209,7 +222,7 @@ recording segments are recorded separately. No samples are reconstructed across
 an interruption. Device reboot identity remains unknown.
 
 The native board requires an existing writable evidence directory in
-`BrainFlowInputParams.other_info`. It saves original notification/configuration
+`BrainFlowInputParams.other_info`. It saves original connection/notification/configuration
 state and planned commands before subscriptions. The Python session creates the
 directory automatically. For a direct BrainFlow call in any binding, provide:
 
@@ -237,8 +250,9 @@ the native board's acquisition state alone does not establish file progress.
 Native `prepare_session()` validates local options; discovery/connection happens
 on the acquisition worker after `start_stream()`. This allows Stop during discovery
 or retry, but differs from drivers that complete connection in `prepare_session()`.
-Discovery uses the Python path's 20-second scan window. Stop during a scan waits
-for that scan to finish, within the session's default 30-second Stop deadline.
+Discovery uses a 20-second scan window by default. Stop interrupts the scan wait;
+an OS call already in progress can still delay cleanup. The session's default
+Stop deadline is 30 seconds.
 Stop fences input, closes the BLE connection and drains accepted batches before
 closing files. The session imposes a Stop deadline and does not declare blocked
 native writes closed. There is no periodic fsync guarantee from the stock writer.
@@ -247,10 +261,10 @@ a blocked file streamer. Live counters can describe adjacent instants; exact
 reconciliation is performed after Stop. A full-pipe fault test exercises the real
 stock writer, responsive status, Stop deadline and refusal to verify open files.
 
-The installer extends BrainFlow's existing BLE bridge with three existing
-SimpleBLE C APIs: scan result count/handle and descriptor reads. It uses the
-SimpleBLE library supplied with the pinned BrainFlow wheel on Linux. Static BLE
-builds call those same C APIs directly. The shared protocol core is C++11; SHA-256
+The installer extends BrainFlow's existing BLE bridge with scan result
+count/handle, descriptor reads and an error-detail accessor. It builds the pinned
+SimpleBLE source with explicit LE discovery and retained C API exceptions. Static
+BLE builds call the same C APIs directly. The shared protocol core is C++11; SHA-256
 uses the MIT-licensed, pinned PicoSHA2 header with its license/source metadata
 under `third_party/`. BrainFlow's file writer is unchanged.
 

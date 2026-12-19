@@ -9,7 +9,9 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -61,9 +63,10 @@ def main() -> None:
         shutil.copy2(file, source / "src/board_controller/inc" / file.name)
     third_party = header.parent / "third_party"
     shutil.copytree(third_party, source / "src/board_controller/inc/third_party", dirs_exist_ok=True)
-    # Extend upstream's existing dynamic/static BLE bridge with the three C APIs
+    # Extend upstream's existing dynamic/static BLE bridge with the C APIs
     # needed for discovery results and capturing notification state before writes.
     extensions = [
+        ("const char *", "gsp_simpleble_last_error", "void", "", '"SimpleBLE error detail unavailable"'),
         ("size_t", "simpleble_adapter_scan_get_results_count", "simpleble_adapter_t handle", "handle", "0"),
         ("simpleble_peripheral_t", "simpleble_adapter_scan_get_results_handle",
          "simpleble_adapter_t handle, size_t index", "handle, index", "nullptr"),
@@ -76,6 +79,64 @@ def main() -> None:
     ble_cpp_path = "src/board_controller/ble_lib_board.cpp"
     def upstream_text(path: str) -> str:
         return subprocess.check_output(["git", "-C", str(upstream), "show", f"{COMMIT}:{path}"]).decode()
+    # Keep the actual OS exception across the C API's success/failure boundary.
+    capi = source / "third_party/SimpleBLE/simplecble/src"
+    write_source(capi / "gsp_error.h", '''#pragma once
+#include <exception>
+#include <string>
+#include <simplecble/export.h>
+extern thread_local std::string gsp_error;
+extern "C" SIMPLECBLE_EXPORT const char *gsp_simpleble_last_error(void);
+''')
+    original = upstream_text("third_party/SimpleBLE/simplecble/src/simplecble.cpp")
+    write_source(capi / "simplecble.cpp", '#include "gsp_error.h"\n' + original + '''
+thread_local std::string gsp_error;
+extern "C" const char *gsp_simpleble_last_error(void) { return gsp_error.c_str(); }
+''')
+    for file, names in (("adapter.cpp", ("scan_start", "scan_stop")),
+                        ("peripheral.cpp", ("connect", "disconnect", "read_descriptor", "notify", "unsubscribe", "write_request"))):
+        original = upstream_text(f"third_party/SimpleBLE/simplecble/src/{file}")
+        for name in names:
+            prefix = "adapter" if file == "adapter.cpp" else "peripheral"
+            pattern = rf"simpleble_err_t simpleble_{prefix}_{name}\(.*?\n\}}"
+            match = re.search(pattern, original, re.DOTALL)
+            if not match or match[0].count("catch (...)") != 1:
+                raise RuntimeError(f"Unexpected SimpleBLE C API: {prefix}_{name}")
+            function = match[0].replace("{\n", '{\n    gsp_error.clear();\n', 1)
+            function = function.replace("catch (...) {", '''catch (const std::exception& failure) {
+        gsp_error = failure.what();
+        return SIMPLEBLE_FAILURE;
+    } catch (...) {
+        gsp_error = "Unknown SimpleBLE exception";''')
+            original = original[:match.start()] + function + original[match.end():]
+        write_source(capi / file, '#include "gsp_error.h"\n' + original)
+    for backend, namespace, filename in (("linux", "SimpleBluez", "AdapterLinux.cpp"),
+                                          ("linux_legacy", "SimpleBluezLegacy", "AdapterLinuxLegacy.cpp")):
+        path = f"third_party/SimpleBLE/simpleble/src/backends/{backend}/{filename}"
+        original = upstream_text(path)
+        original = original.replace("    adapter_->discovery_start();", f'''    {namespace}::Adapter1::DiscoveryFilter filter;
+    filter.Transport = {namespace}::Adapter1::DiscoveryFilter::TransportType::LE;
+    filter.DuplicateData = false;
+    adapter_->discovery_filter(filter);
+    is_scanning_ = true;
+    try {{ adapter_->discovery_start(); }}
+    catch (...) {{ is_scanning_ = false; throw; }}''')
+        original = original.replace("    // TODO: Does a discovery filter need to be set?\n", "")
+        original = original.replace("    SAFE_CALLBACK_CALL(this->_callback_on_scan_start);\n    is_scanning_ = true;",
+                                    "    SAFE_CALLBACK_CALL(this->_callback_on_scan_start);")
+        write_source(source / path, original)
+    # Use the system D-Bus library, including when Python runs inside Conda.
+    write_source(source / "third_party/SimpleBLE/cmake/find/FindDBus1.cmake", '''find_package(PkgConfig REQUIRED)
+pkg_search_module(PC_DBUS REQUIRED dbus-1)
+set(DBus1_LIBRARIES dbus-1)
+set(DBus1_INCLUDE_DIRS ${PC_DBUS_INCLUDE_DIRS})
+if(NOT TARGET dbus-1)
+add_library(dbus-1 SHARED IMPORTED GLOBAL)
+set_target_properties(dbus-1 PROPERTIES IMPORTED_LOCATION "${PC_DBUS_LINK_LIBRARIES}"
+    INTERFACE_INCLUDE_DIRECTORIES "${PC_DBUS_INCLUDE_DIRS}")
+endif()
+set(DBus1_FOUND ${PC_DBUS_FOUND})
+''')
     ble_header, ble_cpp = upstream_text(ble_header_path), upstream_text(ble_cpp_path)
     declarations = ""
     for result, name, arguments, values, failure in extensions:
@@ -154,18 +215,26 @@ def main() -> None:
         print(f"Staged Movesense BrainFlow source at {source}")
         return
     build = work / "build"
+    environment = dict(os.environ, PKG_CONFIG_PATH="")
+    environment["PKG_CONFIG_LIBDIR"] = subprocess.check_output(
+        ["/usr/bin/pkg-config", "--variable=pc_path", "pkg-config"], env=environment, text=True).strip()
     subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
                     f"-DBRAINFLOW_VERSION={VERSION}", "-DBRAINFLOW_COPY_TO_PACKAGE_DIRS=OFF",
-                    *[f"-D{name}=OFF" for name in ("BUILD_BLE", "BUILD_BLUETOOTH", "BUILD_ONNX",
-                      "BUILD_OYMOTION_SDK", "BUILD_SYNCHRONI_SDK", "BUILD_PERIPHERY", "BUILD_TESTS")]], check=True)
+                    "-DBUILD_BLE=ON", "-DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config",
+                    *[f"-D{name}=OFF" for name in ("BUILD_BLUETOOTH", "BUILD_ONNX",
+                      "BUILD_OYMOTION_SDK", "BUILD_SYNCHRONI_SDK", "BUILD_PERIPHERY", "BUILD_TESTS")]], check=True, env=environment)
     subprocess.run(["cmake", "--build", str(build), "--target", "BoardController",
-                    "--parallel", str(args.jobs)], check=True)
+                    "simplecble", "--parallel", str(args.jobs)], check=True, env=environment)
     import brainflow
     destination = Path(brainflow.__file__).parent / "lib/libBoardController.so"
     library = source / "compiled/libBoardController.so"
     temporary = destination.with_suffix(".so.partial")
     shutil.copy2(library, temporary)
     temporary.replace(destination)
+    ble_destination = destination.with_name("libsimpleble-c.so")
+    temporary = ble_destination.with_suffix(".so.partial")
+    shutil.copy2(source / "compiled/libsimpleble-c.so", temporary)
+    temporary.replace(ble_destination)
     # Install enum names into the pinned Python wheel without changing its API.
     shim = destination.parent.parent / "board_shim.py"
     text = shim.read_text()
@@ -184,6 +253,9 @@ def main() -> None:
                          for file in [*headers, *third_party.iterdir()]},
         "board_ids": {"movesense": 1001, "polar": 1002, "movesense_native": 1003},
         "library_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+        "simpleble_sha256": hashlib.sha256(ble_destination.read_bytes()).hexdigest(),
+        "simpleble_le_discovery": True,
+        "simpleble_error_details": True,
     }, indent=2) + "\n")
     print(f"Installed Movesense BrainFlow driver into {destination}")
 

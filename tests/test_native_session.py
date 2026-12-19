@@ -1,5 +1,6 @@
 """Full C++ acquisition with a test-only BLE transport, real BrainFlow/files/checker."""
 import json
+import asyncio
 from pathlib import Path
 import os
 import shutil
@@ -7,12 +8,73 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from importlib.util import find_spec
 
 ROOT=Path(__file__).resolve().parents[1]
 SPEC=find_spec('brainflow')
 BUILD=Path(SPEC.origin).parent/'lib/movesense-build.json' if SPEC else Path('/nonexistent')
 HAS_NATIVE=BUILD.exists() and json.loads(BUILD.read_text()).get('board_ids',{}).get('movesense_native')==1003
+
+
+class NativeSupervisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resumed_input_gets_time_to_reach_files_after_a_silence(self):
+        from ecg_recorder.native_session import NativeMovesenseSession
+        import ecg_recorder.native_session as module
+        with tempfile.TemporaryDirectory() as folder:
+            session=NativeMovesenseSession('fixture',output=Path(folder),stall_seconds=1)
+            session.path=Path(folder);session.desired=True;session.generation=1
+            session.writer=SimpleNamespace(join=lambda _:None,is_alive=lambda:False)
+            elapsed=100.0
+            sleeps=0
+            def status():
+                arrival=0 if sleeps<2 else int(elapsed*10**9)
+                return {'error':None,'state':'recording','last_arrival_ns':{'ecg':arrival,'acc':arrival}}
+            def boundaries():
+                boundary={'generation':1,'monotonic_ns':int(elapsed*10**9)} if sleeps>=3 else None
+                return {'ecg':boundary,'acc':boundary}
+            session._status=status;session._boundaries=boundaries
+            async def sleep(_):
+                nonlocal elapsed,sleeps
+                elapsed+=.6;sleeps+=1
+                if sleeps==4:session.desired=False
+            runtime=SimpleNamespace(create_task=asyncio.create_task,to_thread=asyncio.to_thread,
+                                    shield=asyncio.shield,CancelledError=asyncio.CancelledError,sleep=sleep)
+            clock=SimpleNamespace(monotonic=lambda:elapsed,monotonic_ns=lambda:int(elapsed*10**9))
+            with patch.object(module,'asyncio',runtime),patch.object(module,'time',clock):
+                await session._own()
+            self.assertIsNone(session.error)
+            self.assertTrue(session._ever_recorded)
+            self.assertEqual(sleeps,4)
+
+    async def test_input_silence_is_left_to_native_reconnect_instead_of_file_failure(self):
+        from ecg_recorder.native_session import NativeMovesenseSession
+        import ecg_recorder.native_session as module
+        with tempfile.TemporaryDirectory() as folder:
+            session=NativeMovesenseSession('fixture',output=Path(folder),stall_seconds=1)
+            session.path=Path(folder);session.desired=True;session.generation=1
+            session.writer=SimpleNamespace(join=lambda _:None,is_alive=lambda:False)
+            session._status=lambda:{'error':None,'state':'recording','last_arrival_ns':{'ecg':0,'acc':0}}
+            session._boundaries=lambda:{'ecg':None,'acc':None}
+            elapsed=100
+            sleeps=0
+            async def sleep(_):
+                nonlocal elapsed,sleeps
+                elapsed+=2;sleeps+=1
+                if sleeps==3:session.desired=False
+            clock=SimpleNamespace(monotonic=lambda:elapsed,monotonic_ns=lambda:elapsed*10**9)
+            runtime=SimpleNamespace(create_task=asyncio.create_task,to_thread=asyncio.to_thread,
+                                    shield=asyncio.shield,CancelledError=asyncio.CancelledError,sleep=sleep)
+            with patch.object(module,'asyncio',runtime),patch.object(module,'time',clock):
+                await session._own()
+            self.assertEqual(sleeps,3)
+            self.assertNotIn('output stopped',session.error)
+
+    def test_adapter_index_requires_an_integer(self):
+        from ecg_recorder.native_session import NativeMovesenseSession
+        for index in (-1,.5,True):
+            with self.subTest(index=index),self.assertRaises(ValueError):NativeMovesenseSession(adapter_index=index)
 
 @unittest.skipUnless(HAS_NATIVE and shutil.which('c++'),'Build the native driver and install a C++ compiler')
 class NativeSessionTests(unittest.TestCase):
@@ -39,6 +101,10 @@ class NativeSessionTests(unittest.TestCase):
     def test_native_disconnect_reconnect_keeps_segments(self):self.run_case('disconnect')
     def test_missing_acc_never_reports_recording(self):self.run_case('silentacc')
     def test_stop_during_discovery_retry(self):self.run_case('absent')
+    def test_serial_prefix_does_not_select_another_sensor(self):self.run_case('serial_prefix')
+    def test_original_connection_error_is_retained_in_attempt_history(self):self.run_case('connect_fail')
+    def test_existing_connection_is_not_taken_over(self):self.run_case('already_connected')
+    def test_failed_disconnect_is_reported_instead_of_clean_stop(self):self.run_case('disconnect_fail')
     def test_control_write_failure_stops_cleanly(self):self.run_case('write_fail')
     def test_native_status_and_stop_deadline_survive_blocked_stock_writer(self):self.run_case('blockedwriter')
     def test_malformed_native_packet_fails_and_preserves_prefix(self):self.run_case('malformed')
@@ -71,3 +137,12 @@ class NativeSessionTests(unittest.TestCase):
             self.assertEqual(status['attempt_count'],0)
             self.assertEqual(status['samples'],[0,0])
         finally:board.release_session()
+
+    def test_native_invalid_options_are_rejected_before_bluetooth(self):
+        from brainflow.board_shim import BoardShim, BrainFlowInputParams
+        for options in ({'queue_batches':-1},{'queue_batches':.5},{'adapter_index':.5},
+                        {'stall_seconds':0},{'stall_seconds':float('inf')}):
+            params=BrainFlowInputParams()
+            params.other_info=json.dumps({'evidence_folder':str(self.root),**options})
+            board=BoardShim(1003,params)
+            with self.subTest(options=options),self.assertRaises(Exception):board.prepare_session()

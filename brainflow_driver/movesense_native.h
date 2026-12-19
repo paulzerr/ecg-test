@@ -4,6 +4,9 @@
 #include "gsp_diagnostics.h"
 #include "third_party/picosha2.h"
 #include <atomic>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -31,7 +34,7 @@ class MovesenseNativeBoard : public CheckedBoard
     simpleble_peripheral_t peripheral = nullptr;
     std::vector<std::unique_ptr<Token>> tokens;
     Token *token = nullptr;
-    bool notified = false;
+    bool notified = false, connection_attempted = false;
     movesense_gsp::Decoder decoder;
     std::deque<movesense_gsp::Batch> queue;
     std::array<uint64_t,2> received {}, admitted {}, source_batches {}, rejected {}, last_ns {};
@@ -41,7 +44,7 @@ class MovesenseNativeBoard : public CheckedBoard
     uint32_t generation = 0;
     int ecg_rate = 512, acc_rate = 104, adapter_index = 0;
     size_t queue_limit = 8192;
-    double stall_seconds = 10;
+    double stall_seconds = 10, scan_seconds = 20;
     std::string evidence_folder, pinned_serial, state = "stopped", error, callback_error;
     std::string diagnostics_path;
     std::unique_ptr<GspDiagnostics> diagnostics;
@@ -71,6 +74,11 @@ class MovesenseNativeBoard : public CheckedBoard
     static simpleble_uuid_t service () { return uuid ("34802252-7185-4d5d-b431-630e7050e8f0"); }
     static simpleble_uuid_t command_uuid () { return uuid ("34800001-7185-4d5d-b431-630e7050e8f0"); }
     static simpleble_uuid_t notify_uuid () { return uuid ("34800002-7185-4d5d-b431-630e7050e8f0"); }
+    std::string transport_error (const char *operation)
+    {
+        const char *detail = gsp_simpleble_last_error ();
+        return std::string (operation) + (detail && *detail ? ": " + std::string (detail) : "");
+    }
     static void notification (simpleble_peripheral_t, simpleble_uuid_t, simpleble_uuid_t,
         const uint8_t *data, size_t size, void *context)
     {
@@ -161,7 +169,7 @@ class MovesenseNativeBoard : public CheckedBoard
         }
         if (diagnostics) diagnostics->emit ("command",mono (),utc (),packet.data (),packet.size ());
         if (simpleble_peripheral_write_request (peripheral,service (),command_uuid (),packet.data (),packet.size ()) != SIMPLEBLE_SUCCESS)
-            throw TransportError ("GSP write failed");
+            throw TransportError (transport_error ("GSP write failed"));
         std::unique_lock<std::mutex> guard (state_mutex);
         if (!changed.wait_for (guard,std::chrono::seconds (5),[&] { return !running || reply_ready || !callback_error.empty (); }))
             throw std::runtime_error ("GSP command timed out; device outcome unknown: " + path);
@@ -197,34 +205,53 @@ class MovesenseNativeBoard : public CheckedBoard
         if (size_t (adapter_index) >= simpleble_adapter_get_count ()) throw TransportError ("No selected Bluetooth adapter");
         adapter = simpleble_adapter_get_handle (adapter_index);
         if (!adapter) throw TransportError ("Bluetooth adapter unavailable");
-        if (simpleble_adapter_scan_for (adapter,20000) != SIMPLEBLE_SUCCESS) throw TransportError ("Bluetooth scan failed");
+        if (simpleble_adapter_scan_start (adapter) != SIMPLEBLE_SUCCESS)
+            throw TransportError (transport_error ("Bluetooth scan failed"));
+        try
+        {
+            std::unique_lock<std::mutex> guard (state_mutex);
+            changed.wait_for (guard,std::chrono::duration<double> (scan_seconds),[&] { return !running; });
+        }
+        catch (...) { simpleble_adapter_scan_stop (adapter); throw; }
+        if (simpleble_adapter_scan_stop (adapter) != SIMPLEBLE_SUCCESS)
+            throw TransportError (transport_error ("Bluetooth scan Stop failed"));
+        if (!running) throw TransportError ("Stop requested");
+        // The backend's result collection is read only after scanning stops.
         for (size_t i = 0; i < simpleble_adapter_scan_get_results_count (adapter); ++i)
         {
             auto candidate = simpleble_adapter_scan_get_results_handle (adapter,i);
+            if (!candidate) continue;
             char *raw_name = simpleble_peripheral_identifier (candidate);
             char *raw_address = simpleble_peripheral_address (candidate);
             std::string name = raw_name ? raw_name : "", address = raw_address ? raw_address : "";
             if (raw_name) simpleble_free (raw_name);
             if (raw_address) simpleble_free (raw_address);
-            bool matching = name.find ("Movesense") == 0 &&
-                (pinned_serial.empty () || name.find (pinned_serial) != std::string::npos) &&
+            std::transform (address.begin (),address.end (),address.begin (),[] (unsigned char c) { return std::toupper (c); });
+            bool matching = name.find ("Movesense ") == 0 &&
+                (pinned_serial.empty () || name == "Movesense " + pinned_serial) &&
                 (params.mac_address.empty () || params.mac_address == address);
             if (matching && !peripheral) peripheral = candidate;
             else simpleble_peripheral_release_handle (candidate);
         }
         if (!peripheral) throw TransportError ("Selected Movesense not found");
-        if (!running) throw TransportError ("Stop requested");
-        if (simpleble_peripheral_connect (peripheral) != SIMPLEBLE_SUCCESS) throw TransportError ("Movesense connection failed");
+        bool connected = false;
+        if (simpleble_peripheral_is_connected (peripheral,&connected) != SIMPLEBLE_SUCCESS)
+            throw TransportError ("Original connection state cannot be captured");
+        save ("connection-before",{{"original_connected",connected},{"planned","connect; disconnect on cleanup"}});
+        if (connected) throw std::runtime_error ("Selected Movesense already connected; refusing replacement");
+        connection_attempted = true;
+        if (simpleble_peripheral_connect (peripheral) != SIMPLEBLE_SUCCESS)
+            throw TransportError (transport_error ("Movesense connection failed"));
         uint8_t *original = nullptr; size_t length = 0;
         if (simpleble_peripheral_read_descriptor (peripheral,service (),notify_uuid (),
                 uuid ("00002902-0000-1000-8000-00805f9b34fb"),&original,&length) != SIMPLEBLE_SUCCESS)
-            throw std::runtime_error ("Original notification state cannot be captured");
+            throw std::runtime_error (transport_error ("Original notification state cannot be captured"));
         std::vector<uint8_t> before (original,original+length); simpleble_free (original);
         save ("notifications-before",{{"original_hex",movesense_gsp::hex (before)}, {"planned","0100"}});
         if (before != std::vector<uint8_t> ({0,0})) throw std::runtime_error ("Notifications already active; refusing replacement");
         tokens.emplace_back (new Token (this,generation)); token = tokens.back ().get ();
         if (simpleble_peripheral_notify (peripheral,service (),notify_uuid (),notification,token) != SIMPLEBLE_SUCCESS)
-            throw TransportError ("Enabling GSP notifications failed");
+            throw TransportError (transport_error ("Enabling GSP notifications failed"));
         notified = true;
         auto hello = command (0);
         if (hello.size () < 2 || hello[0] != 1 || hello.back () != 0) throw std::runtime_error ("Unsupported GSP HELLO");
@@ -282,17 +309,26 @@ class MovesenseNativeBoard : public CheckedBoard
             command (1,paths[1]);
         }
     }
-    void disconnect ()
+    json disconnect ()
     {
+        json result = {{"errors",json::array ()},{"connection_attempted",connection_attempted},{"disconnected",nullptr}};
         if (token) token->active = false;
         if (peripheral)
         {
-            if (notified) simpleble_peripheral_unsubscribe (peripheral,service (),notify_uuid ());
-            simpleble_peripheral_disconnect (peripheral);
+            if (notified && simpleble_peripheral_unsubscribe (peripheral,service (),notify_uuid ()) != SIMPLEBLE_SUCCESS)
+                result["errors"].push_back (transport_error ("Disabling notifications failed"));
+            if (connection_attempted)
+            {
+                if (simpleble_peripheral_disconnect (peripheral) != SIMPLEBLE_SUCCESS)
+                    result["errors"].push_back (transport_error ("Bluetooth disconnect failed"));
+                bool connected = true;
+                result["disconnected"] = simpleble_peripheral_is_connected (peripheral,&connected) == SIMPLEBLE_SUCCESS && !connected;
+            }
             simpleble_peripheral_release_handle (peripheral);
         }
         if (adapter) simpleble_adapter_release_handle (adapter);
-        peripheral = nullptr; adapter = nullptr; token = nullptr; notified = false;
+        peripheral = nullptr; adapter = nullptr; token = nullptr; notified = connection_attempted = false;
+        return result;
     }
     void drain ()
     {
@@ -315,7 +351,6 @@ class MovesenseNativeBoard : public CheckedBoard
             std::string reason = "Stop requested"; bool fatal = false;
             {
                 std::lock_guard<std::mutex> guard (state_mutex);
-                if (attempts.size () >= 10000) { error = "Connection attempt limit reached"; break; }
                 ++generation; state = generation == 1 ? "connecting" : "reconnecting";
                 attempts.push_back ({{"generation",generation},{"started_monotonic_ns",mono ()},{"started_utc_ns",utc ()}});
                 reference = pending_ref = 0; reply_ready = false; callback_error.clear ();
@@ -348,11 +383,14 @@ class MovesenseNativeBoard : public CheckedBoard
             }
             catch (const TransportError &failure) { reason = failure.what (); ++failures; }
             catch (const std::exception &failure) { reason = failure.what (); fatal = true; }
-            disconnect ();
-            try { drain (); } catch (const std::exception &failure) { reason = failure.what (); fatal = true; }
+            json cleanup = disconnect ();
+            if (cleanup["connection_attempted"].get<bool> () && !cleanup["disconnected"].get<bool> ())
+            { reason += "; Bluetooth disconnect could not be confirmed"; fatal = true; }
+            try { drain (); } catch (const std::exception &failure) { reason += "; drain failed: " + std::string (failure.what ()); fatal = true; }
             {
                 std::lock_guard<std::mutex> guard (state_mutex);
                 attempts.back ()["ended_monotonic_ns"] = mono (); attempts.back ()["reason"] = reason;
+                attempts.back ()["cleanup"] = cleanup;
                 if (!segments.empty () && segments.back ()["generation"] == generation)
                 { segments.back ()["ended_monotonic_ns"] = mono (); segments.back ()["sample_end"] = counters (admitted); segments.back ()["reason"] = reason; }
                 if (fatal) { error = reason; state = "failed"; running = false; }
@@ -376,9 +414,14 @@ public:
             json settings = params.other_info.empty () ? json::object () : json::parse (params.other_info);
             evidence_folder = settings.value ("evidence_folder",std::string ());
             diagnostics_path = settings.value ("diagnostics_path",std::string ());
+            if ((settings.contains ("adapter_index") && !settings["adapter_index"].is_number_integer ()) ||
+                (settings.contains ("queue_batches") && !settings["queue_batches"].is_number_integer ())) return 13;
             adapter_index = settings.value ("adapter_index",0); queue_limit = settings.value ("queue_batches",8192);
             stall_seconds = settings.value ("stall_seconds",10.0); pinned_serial = params.serial_number;
-            if (evidence_folder.empty () || adapter_index < 0 || !queue_limit || queue_limit > 1000000 || stall_seconds <= 0) return 13;
+            scan_seconds = settings.value ("scan_seconds",20.0);
+            std::transform (params.mac_address.begin (),params.mac_address.end (),params.mac_address.begin (),[] (unsigned char c) { return std::toupper (c); });
+            if (evidence_folder.empty () || adapter_index < 0 || !queue_limit || queue_limit > 1000000 ||
+                !std::isfinite (stall_seconds) || stall_seconds <= 0 || !std::isfinite (scan_seconds) || scan_seconds <= 0) return 13;
         }
         catch (const json::exception &) { return 13; }
         return CheckedBoard::prepare_session ();

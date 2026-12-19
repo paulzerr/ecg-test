@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 using Callback = void (*) (simpleble_peripheral_t,simpleble_uuid_t,simpleble_uuid_t,const uint8_t *,size_t,void *);
+std::atomic<bool> scanning {false};
 struct Device
 {
     std::atomic<bool> connected {false}, active {false}, ecg {false}, acc {false};
@@ -52,20 +53,32 @@ void produce (Device *d)
 }
 extern "C"
 {
+const char *gsp_simpleble_last_error () { return "org.bluez.Error.Failed: fixture connection rejected"; }
 size_t simpleble_adapter_get_count () { return 1; }
 simpleble_adapter_t simpleble_adapter_get_handle (size_t) { return reinterpret_cast<void *> (1); }
 void simpleble_adapter_release_handle (simpleble_adapter_t) {}
 simpleble_err_t simpleble_adapter_scan_for (simpleble_adapter_t,int)
 { std::this_thread::sleep_for (std::chrono::milliseconds (10)); return SIMPLEBLE_SUCCESS; }
-size_t simpleble_adapter_scan_get_results_count (simpleble_adapter_t) { return mode () == "absent" ? 0 : 1; }
+simpleble_err_t simpleble_adapter_scan_start (simpleble_adapter_t) { scanning = true; return SIMPLEBLE_SUCCESS; }
+simpleble_err_t simpleble_adapter_scan_stop (simpleble_adapter_t) { scanning = false; return SIMPLEBLE_SUCCESS; }
+size_t simpleble_adapter_scan_get_results_count (simpleble_adapter_t)
+{
+    // The upstream backend does not synchronize its live result map.
+    if (scanning) std::abort ();
+    return mode () == "absent" ? 0 : 1;
+}
 simpleble_peripheral_t simpleble_adapter_scan_get_results_handle (simpleble_adapter_t,size_t) { return new Device; }
-char *simpleble_peripheral_identifier (simpleble_peripheral_t) { return ::strdup ("Movesense fixture"); }
+char *simpleble_peripheral_identifier (simpleble_peripheral_t)
+{ return ::strdup (mode () == "serial_prefix" ? "Movesense fixture-extra" : "Movesense fixture"); }
 char *simpleble_peripheral_address (simpleble_peripheral_t) { return ::strdup ("00:11:22:33:44:55"); }
 void simpleble_free (void *p) { std::free (p); }
 simpleble_err_t simpleble_peripheral_connect (simpleble_peripheral_t p)
-{ static_cast<Device *> (p)->connected = true; return SIMPLEBLE_SUCCESS; }
+{
+    if (mode () == "connect_fail") return SIMPLEBLE_FAILURE;
+    static_cast<Device *> (p)->connected = true; return SIMPLEBLE_SUCCESS;
+}
 simpleble_err_t simpleble_peripheral_is_connected (simpleble_peripheral_t p,bool *value)
-{ *value = static_cast<Device *> (p)->connected; return SIMPLEBLE_SUCCESS; }
+{ *value = mode () == "already_connected" || static_cast<Device *> (p)->connected; return SIMPLEBLE_SUCCESS; }
 simpleble_err_t simpleble_peripheral_read_descriptor (simpleble_peripheral_t,simpleble_uuid_t,
     simpleble_uuid_t,simpleble_uuid_t,uint8_t **data,size_t *size)
 {
@@ -87,7 +100,10 @@ simpleble_err_t simpleble_peripheral_unsubscribe (simpleble_peripheral_t p,simpl
     return SIMPLEBLE_SUCCESS;
 }
 simpleble_err_t simpleble_peripheral_disconnect (simpleble_peripheral_t p)
-{ static_cast<Device *> (p)->connected = false; return SIMPLEBLE_SUCCESS; }
+{
+    if (mode () == "disconnect_fail") return SIMPLEBLE_FAILURE;
+    static_cast<Device *> (p)->connected = false; return SIMPLEBLE_SUCCESS;
+}
 void simpleble_peripheral_release_handle (simpleble_peripheral_t p)
 { auto d = static_cast<Device *> (p); d->active = false; if (d->thread.joinable ()) d->thread.join (); delete d; }
 simpleble_err_t simpleble_peripheral_write_request (simpleble_peripheral_t p,simpleble_uuid_t,simpleble_uuid_t,
