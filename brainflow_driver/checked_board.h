@@ -2,6 +2,7 @@
 
 #include "ble_lib_board.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -12,11 +13,11 @@ class CheckedBoard : public BLELibBoard
 protected:
     const bool polar;
     std::mutex intake_mutex;
-    bool prepared = false;
-    bool streaming = false;
-    std::array<uint64_t, 2> samples {};
-    std::array<uint64_t, 2> batches {};
-    std::array<uint32_t, 2> generations {};
+    std::atomic<bool> prepared {false};
+    std::atomic<bool> streaming {false};
+    std::array<std::atomic<uint64_t>, 2> samples {};
+    std::array<std::atomic<uint64_t>, 2> batches {};
+    std::array<std::atomic<uint32_t>, 2> generations {};
 
 public:
     const int rows;
@@ -37,9 +38,8 @@ public:
         if (streaming) return 8;
         int result = prepare_for_acquisition (size, streamer);
         if (result) return result;
-        samples.fill (0);
-        batches.fill (0);
-        generations.fill (0);
+        for (size_t i = 0; i < samples.size (); ++i)
+        { samples[i] = 0; batches[i] = 0; generations[i] = 0; }
         streaming = true;
         return 0;
     }
@@ -60,13 +60,17 @@ public:
 
     int config_board (std::string config, std::string &response) override
     {
-        std::lock_guard<std::mutex> guard (intake_mutex);
         if (config == "status")
         {
-            response = json {{"contract", 1}, {"samples", samples}, {"batches", batches},
-                {"generations", generations}, {"streaming", streaming}}.dump ();
+            // Read-only progress must not wait behind a blocked file streamer.
+            // Live counters can be from adjacent instants; final checks run after Stop.
+            response = json {{"contract", 1}, {"samples", {samples[0].load (),samples[1].load ()}},
+                {"batches", {batches[0].load (),batches[1].load ()}},
+                {"generations", {generations[0].load (),generations[1].load ()}},
+                {"streaming", streaming.load ()}}.dump ();
             return 0;
         }
+        std::lock_guard<std::mutex> guard (intake_mutex);
         if (streaming) return 8;
         try
         {

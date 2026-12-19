@@ -40,6 +40,7 @@ class NativeSessionTests(unittest.TestCase):
     def test_missing_acc_never_reports_recording(self):self.run_case('silentacc')
     def test_stop_during_discovery_retry(self):self.run_case('absent')
     def test_control_write_failure_stops_cleanly(self):self.run_case('write_fail')
+    def test_native_status_and_stop_deadline_survive_blocked_stock_writer(self):self.run_case('blockedwriter')
     def test_malformed_native_packet_fails_and_preserves_prefix(self):self.run_case('malformed')
     def test_queue_exhaustion_fails_explicitly(self):self.run_case('flood')
     def test_original_state_read_failure_never_enables_notifications(self):

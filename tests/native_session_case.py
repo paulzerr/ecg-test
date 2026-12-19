@@ -1,6 +1,7 @@
 """Subprocess driver exercise with a private test-only SimpleBLE library."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -13,9 +14,19 @@ from ecg_recorder.native_session import NativeMovesenseSession
 from ecg_recorder.brainflow_format import file_batches
 
 async def main():
-    s=NativeMovesenseSession('fixture',output=Path(folder),logs=mode in ('good','fragmented'),
+    class PipeSession(NativeMovesenseSession):
+        def _board_params(self,params):
+            super()._board_params(params)
+            os.mkfifo(self.path/'ecg.tsv')
+            self.pipe_reader=os.open(self.path/'ecg.tsv',os.O_RDONLY|os.O_NONBLOCK)
+        def _boundaries(self):
+            # This fault test tests Stop during a blocked native writer; it does
+            # not claim readable FIFO output or recording readiness.
+            return {key:None for key in self.streams}
+    constructor=PipeSession if mode=='blockedwriter' else NativeMovesenseSession
+    s=constructor('fixture',output=Path(folder),logs=mode in ('good','fragmented'),
         acc_rate=None if mode=='ecgonly' else 104,stall_seconds=.25 if mode=='silentacc' else 10,
-        queue_batches=1 if mode=='flood' else 8192)
+        queue_batches=1 if mode=='flood' else 8192,stop_seconds=.05 if mode=='blockedwriter' else 30)
     s.source.provenance='SIMULATED'
     await s.start()
     caught=None;started=time.monotonic()
@@ -33,11 +44,33 @@ async def main():
             assert not s._ever_recorded
         elif mode in ('absent','write_fail'):
             await asyncio.sleep(.25)
+        elif mode=='blockedwriter':
+            await asyncio.sleep(.7)
+            status=s._native_status
+            assert status['source']['received']['ecg']>status['samples'][0],status
+            # A status response was available despite a full pipe/file writer.
+            assert status['queued_batches']>0,status
         else:
             async with asyncio.timeout(4):await s.wait()
     except Exception as error:caught=f'{type(error).__name__}: {error}'
     finally:await asyncio.gather(s.stop(),s.stop())
-    checked=await s.check()
+    if mode=='blockedwriter':
+        assert s.writer.is_alive()
+        assert 'Stop deadline' in s.error,s.error
+        before=time.monotonic()
+        try:
+            await s.check()
+            raise AssertionError('Live native writer was declared safe to check')
+        except RuntimeError as error:
+            checked={'not_run':str(error),'writer_was_live':True}
+        # Unblock the actual stock writer so the test leaves no running thread.
+        async with asyncio.timeout(4):
+            while s.writer.is_alive():
+                try:os.read(s.pipe_reader,65536)
+                except BlockingIOError:pass
+                await asyncio.sleep(.001)
+        os.close(s.pipe_reader)
+    else:checked=await s.check()
     account=s.accounting()
     normal=mode in ('good','fragmented','ecgonly','disconnect')
     if normal:
@@ -79,7 +112,7 @@ async def main():
                     assert (batch.protocol,batch.data,batch.monotonic_ns,batch.utc_ns)==wire[key][index]
     else:
         assert s.state=='failed',account
-        assert checked['completion']=='failed',checked
+        if mode!='blockedwriter':assert checked['completion']=='failed',checked
         if mode=='silentacc':assert not s._ever_recorded
         if mode=='flood':assert 'exhausted' in s.error,account
     result={'case':mode,'session':str(s.path),'state':s.state,'error':s.error,'caught':caught,

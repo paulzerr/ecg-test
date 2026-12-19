@@ -233,6 +233,10 @@ or retry, but differs from drivers that complete connection in `prepare_session(
 Stop fences input, closes the BLE connection and drains accepted batches before
 closing files. The session imposes a Stop deadline and does not declare blocked
 native writes closed. There is no periodic fsync guarantee from the stock writer.
+Read-only driver status uses atomic progress counters and does not wait behind
+a blocked file streamer. Live counters can describe adjacent instants; exact
+reconciliation is performed after Stop. A full-pipe fault test exercises the real
+stock writer, responsive status, Stop deadline and refusal to verify open files.
 
 The installer extends BrainFlow's existing BLE bridge with three existing
 SimpleBLE C APIs: scan result count/handle and descriptor reads. It uses the
