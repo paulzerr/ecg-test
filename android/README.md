@@ -45,6 +45,9 @@ A foreground service owns the recording and a renewed partial wake lock keeps
 its CPU work active when the screen is off. Closing the activity does not Stop.
 Readiness requires fresh, visible file output from every enabled stream in the
 current connection segment. It is not a power-loss durability guarantee.
+Temporary discovery/connection failures keep retrying until Stop, without an
+automatic overall startup deadline. Explicit acquisition/file failures still
+end the session; individual operation and Stop deadlines remain in place.
 
 Each recording creates a new `.brainflow` directory under the app's external
 files/`recordings` directory. The screen shows its exact path. ECG/ACC TSV files

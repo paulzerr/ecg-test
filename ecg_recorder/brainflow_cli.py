@@ -6,6 +6,7 @@
 import argparse
 import asyncio
 import json
+import math
 from pathlib import Path
 import signal
 import time
@@ -18,9 +19,12 @@ from ecg_recorder.brainflow_format import check_brainflow_session
 async def record(sensor: str | None, seconds: float | None = None, *,
                  ecg_rate: int | None = None, acc_rate: int | None | str = "default",
                  output: Path = Path("recordings"), diagnostics: bool = False,
-                 family: str = "movesense", transport: str = "python") -> Path:
+                 family: str = "movesense", transport: str = "python",
+                 startup_timeout: float | None = None) -> Path:
     if seconds is not None and seconds <= 0:
         raise ValueError("Positive duration required")
+    if startup_timeout is not None and (not math.isfinite(startup_timeout) or startup_timeout <= 0):
+        raise ValueError("Startup timeout must be a positive finite number")
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -44,8 +48,8 @@ async def record(sensor: str | None, seconds: float | None = None, *,
             if ready_at is None and session.state == "recording":
                 ready_at = now
                 print(f"Recording: ECG {ecg_rate} Hz, ACC {acc_rate if acc_rate else 'off'}", flush=True)
-            if ready_at is None and now - began > 120:
-                raise TimeoutError("Both streams did not reach the recording files within 120 seconds")
+            if ready_at is None and startup_timeout is not None and now - began > startup_timeout:
+                raise TimeoutError(f"All enabled streams did not reach the recording files within {startup_timeout:g} seconds")
             if ready_at is not None and seconds is not None and now - ready_at >= seconds:
                 break
             await asyncio.sleep(.1)
@@ -73,6 +77,8 @@ def main() -> None:
     parser.add_argument("--transport", choices=("python", "native"), default="python",
                         help="Native C++ GSP acquisition is available for Movesense")
     parser.add_argument("--seconds", type=float, help="Duration after fresh file output; omit to record until Ctrl-C")
+    parser.add_argument("--startup-timeout", type=float, metavar="SECONDS",
+                        help="Optional startup limit; by default retry temporary connection failures until Ctrl-C")
     parser.add_argument("--ecg-rate", type=int, help="Default: Movesense 512, Polar 130")
     parser.add_argument("--acc-rate", type=int, help="Default: Movesense 104, Polar 25; 0 disables acceleration")
     parser.add_argument("--output", type=Path, default=Path("recordings"))
@@ -88,7 +94,8 @@ def main() -> None:
         BoardShim.disable_board_logger()
     asyncio.run(record(args.sensor, args.seconds, ecg_rate=args.ecg_rate,
                        acc_rate="default" if args.acc_rate is None else args.acc_rate or None,
-                       output=args.output, diagnostics=args.diagnostics, family=args.family, transport=args.transport))
+                       output=args.output, diagnostics=args.diagnostics, family=args.family, transport=args.transport,
+                       startup_timeout=args.startup_timeout))
 
 
 if __name__ == "__main__":

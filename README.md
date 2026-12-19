@@ -22,6 +22,11 @@ fresh data. `--acc-rate 0` records ECG only. `--diagnostics` also saves raw prot
 and lifecycle logs. The [example](examples/record_movesense_brainflow.py) runs as
 `python -m examples.record_movesense_brainflow` with the same parameters.
 
+Startup has no overall deadline by default: temporary Bluetooth failures keep
+retrying until Ctrl-C. Set `--startup-timeout 120` only when a bounded startup
+wait is wanted. SDK `wait_ready()` likewise waits without a deadline unless
+the caller supplies a timeout. Individual operations and Stop remain bounded.
+
 ```python
 import asyncio
 from pathlib import Path
@@ -32,7 +37,7 @@ async def record():
         "234130000644", Path("recordings"), ecg_rate=512, acc_rate=104
     ).start()
     try:
-        await session.wait_ready(timeout=120)
+        await session.wait_ready()
         await asyncio.sleep(60)
     finally:
         await session.stop()

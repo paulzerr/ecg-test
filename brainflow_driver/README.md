@@ -22,6 +22,13 @@ There is no UDP bridge or second measurement recorder. Board 1001 requires the
 Python BLE frontend. Board 1003 owns the complete native GSP acquisition path and can be called through BrainFlow's other bindings. The
 Android library build and physical Android qualification remain later work.
 
+Manual startup has no automatic overall deadline. Temporary discovery/connection
+failures keep retrying until Stop; explicit fatal errors still end the session.
+CLI `--startup-timeout SECONDS` and SDK `wait_ready(timeout=SECONDS)` optionally
+bound the initial wait. Recording duration starts after fresh file output from
+every enabled stream. Per-operation timeouts, file-progress checks and Stop
+deadlines are independent of this startup policy.
+
 ## Build
 
 ```bash

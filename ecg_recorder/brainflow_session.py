@@ -313,7 +313,7 @@ class BrainFlowSession:
             except OSError as error:
                 self.error, self.state = f"Could not save final accounting: {error}", "failed"
 
-    async def wait_ready(self, timeout: float = 120) -> None:
+    async def wait_ready(self, timeout: float | None = None) -> None:
         async with asyncio.timeout(timeout):
             while self.state != "recording":
                 if self.task is None or self.task.done():

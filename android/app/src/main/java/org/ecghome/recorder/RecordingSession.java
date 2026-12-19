@@ -78,7 +78,7 @@ final class RecordingSession {
             if(accRate>0)board.add_streamer("file://"+new File(folder,"acc.tsv").getAbsolutePath()+":w",1);
             if(stopping.get())return;
             board.start_stream(Math.max(1024,Math.max(ecgRate,accRate)*30));started=true;writerOpen=true;
-            long generation=0,firstInput=0,began=System.nanoTime();String history="";
+            long generation=0,firstInput=0;String history="";
             while(!stopping.get()) {
                 status=new JSONObject(board.config_board("status"));
                 if(!status.isNull("error"))throw new IOException(status.getString("error"));
@@ -97,7 +97,6 @@ final class RecordingSession {
                     state=nativeState;
                     if(nativeState.equals("stopped"))throw new IOException("Acquisition stopped unexpectedly");
                 }
-                if(!everRecorded && now-began>120_000_000_000L)throw new IOException("No fresh file output from all streams within 120 seconds");
                 Thread.sleep(200);
             }
         }catch(Exception failure){error=failure.toString();}
