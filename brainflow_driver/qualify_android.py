@@ -68,9 +68,14 @@ def main() -> None:
             if paths:
                 (target / "internal.tar").write_bytes(command("exec-out", "run-as", package, "tar", "-cf", "-", "."))
                 external = f"/sdcard/Android/data/{package}/files"
-                exists = command("shell", "run-as", package, "sh", "-c", f"test -d {external} && echo yes", check=False)
-                if exists.strip() == b"yes":
-                    (target / "external.tar").write_bytes(command("exec-out", "run-as", package, "tar", "-cf", "-", "-C", external, "."))
+                listing = subprocess.run([*adb, "shell", "ls", "-d", external], capture_output=True, timeout=30)
+                (target / "external-state.txt").write_bytes(listing.stdout + listing.stderr)
+                if listing.returncode == 0:
+                    # The ADB shell can read app external files; run-as may be
+                    # denied by scoped storage even when those files exist.
+                    (target / "external.tar").write_bytes(command("exec-out", "tar", "-cf", "-", "-C", external, "."))
+                elif b"No such file or directory" not in listing.stderr:
+                    raise RuntimeError(f"Could not capture original external files for {package}")
         (folder / "activity.txt").write_bytes(command("shell", "dumpsys", "activity", "activities"))
         (folder / "bluetooth.txt").write_bytes(command("shell", "dumpsys", "bluetooth_manager"))
         (folder / "screen.png").write_bytes(command("exec-out", "screencap", "-p"))

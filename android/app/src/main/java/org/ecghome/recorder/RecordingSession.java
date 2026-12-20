@@ -18,6 +18,8 @@ final class RecordingSession {
     private static final String PROCESS_ID=UUID.randomUUID().toString();
     final AtomicBoolean stopping=new AtomicBoolean();
     volatile String state="starting",error=null;
+    volatile String lastConnectionFailure=null;
+    volatile int connectionAttempts=0;
     volatile File folder;
     volatile boolean writerOpen=false,finished=false;
     private final Context context;
@@ -124,7 +126,8 @@ final class RecordingSession {
             if(deadline!=null)deadline.cancel(false);
             deadlines.shutdown();
             try {
-                if(!everRecorded && error==null)error="Stopped before fresh output from all streams";
+                if(!everRecorded && error==null)error="Stopped before fresh output from all streams"+
+                    (lastConnectionFailure==null?"":". Last connection failure: "+lastConnectionFailure);
                 if(status!=null && !status.isNull("error"))error=status.getString("error");
                 state=error==null?"stopped":"failed";
                 JSONObject completion=new JSONObject().put("state",state).put("error",error==null?JSONObject.NULL:error)
@@ -142,7 +145,7 @@ final class RecordingSession {
                     writeHistory();write("completion.json",completion);
                     if(!writerOpen && status!=null)verify();
                 }
-            }catch(Exception failure){error="Final verification/persistence failed: "+failure;state="failed";
+            }catch(Exception failure){error=(error==null?"":error+"; ")+"Final verification/persistence failed: "+failure;state="failed";
                 try{if(folder!=null){
                     File original=new File(folder,"completion.json");
                     JSONObject completion=original.exists()?new JSONObject(new String(Files.readAllBytes(original.toPath()),StandardCharsets.UTF_8)):new JSONObject();
@@ -156,16 +159,20 @@ final class RecordingSession {
     private void verify() throws Exception {
         JSONObject source=status.getJSONObject("source"),accepted=source.getJSONObject("accepted"),results=new JSONObject();
         JSONArray nativeSamples=status.getJSONArray("samples"),nativeBatches=status.getJSONArray("batches");
+        boolean anyData=false;
         for(String key:accRate>0?new String[]{"ecg","acc"}:new String[]{"ecg"}) {
             int preset=key.equals("ecg")?0:1;JSONObject expected=accepted.getJSONObject(key);
             long samples=expected.getLong("samples"),batches=expected.getLong("batches");
-            if(samples<=0 || nativeSamples.getLong(preset)!=samples || nativeBatches.getLong(preset)!=batches ||
+            if(nativeSamples.getLong(preset)!=samples || nativeBatches.getLong(preset)!=batches ||
                 source.getJSONObject("received").getLong(key)!=samples || source.getJSONObject("rejected").getLong(key)!=0)
-                throw new IOException("Independent counters disagree for "+key);
+                throw new IOException("Independent counters disagree for "+key+": received="+
+                    source.getJSONObject("received").getLong(key)+", accepted="+samples+", written="+
+                    nativeSamples.getLong(preset)+", rejected="+source.getJSONObject("rejected").getLong(key));
+            anyData|=samples>0;
             results.put(key,new JSONObject(RecordedFile.check(new File(folder,key+".tsv"),preset==0?1:3,
                 samples,batches,expected.getString("sha256"))));
         }
-        write("assessment.json",new JSONObject().put("driver_to_file","PASS").put("completion",state)
+        write("assessment.json",new JSONObject().put("driver_to_file",anyData?"PASS":"NO_DATA").put("completion",state)
             .put("streams",results).put("upstream_sample_loss","UNKNOWN").put("final_file_sync","PASS"));
     }
     private boolean fresh(String stream,long generation,long now)throws Exception {
@@ -174,7 +181,14 @@ final class RecordingSession {
     }
     private void updateHistory(String kind,JSONArray entries)throws Exception {
         int count=status.getInt(kind+"_count");
-        for(int i=Math.max(0,entries.length()-1);i<count;i++)entries.put(i,new JSONObject(board.config_board(kind+":"+i)));
+        for(int i=Math.max(0,entries.length()-1);i<count;i++) {
+            JSONObject entry=new JSONObject(board.config_board(kind+":"+i));entries.put(i,entry);
+            if(kind.equals("attempt")) {
+                String reason=entry.optString("reason","");
+                if(!reason.isEmpty() && !reason.equals("Stop requested"))lastConnectionFailure=reason;
+            }
+        }
+        if(kind.equals("attempt"))connectionAttempts=count;
     }
     private void writeHistory()throws Exception {write("segments.json",segments);write("attempts.json",attempts);}
     private void write(String name,Object value)throws IOException {

@@ -52,6 +52,10 @@ current connection segment. It is not a power-loss durability guarantee.
 Temporary discovery/connection failures keep retrying until Stop, without an
 automatic overall startup deadline. Explicit acquisition/file failures still
 end the session; individual operation and Stop deadlines remain in place.
+During retries, the screen shows the attempt number and latest failed attempt's
+reason. An empty recording is reported as `NO_DATA`; zero samples do not imply
+that independent counters disagree. A true disagreement includes the actual
+received, accepted, written and rejected sample counts in its error.
 
 Each recording creates a new `.brainflow` directory under the app's external
 files/`recordings` directory. The screen shows its exact path. ECG/ACC TSV files
@@ -59,6 +63,11 @@ are the recordings themselves. Metadata includes process identity, readable host
 boot identity (null when Android denies it), requested rates and the driver build.
 Original settings and subscription plans are saved before acquisition. Connection
 attempts and recording segments are retained. Sensor boot identity remains unknown.
+**Share session details** opens Android's share chooser with saved metadata,
+connection attempts and completion/assessment JSON, without measurement values.
+After reopening or updating the app it uses the most recent saved session when
+there is no current session. This lets a phone failure be inspected without
+accessing Android's restricted app-data directory or making a new recording.
 
 Stop fences input, closes the native writer and then checks exact values,
 original timestamps, sequences and independent counts/hashes. Files are synced

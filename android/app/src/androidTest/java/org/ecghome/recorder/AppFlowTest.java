@@ -108,7 +108,45 @@ public class AppFlowTest {
         org.json.JSONArray attempts=new org.json.JSONArray(new String(java.nio.file.Files.readAllBytes(
             new java.io.File(session.folder,"attempts.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
         assertEquals("Selected Movesense not found",attempts.getJSONObject(0).getString("reason"));
+        assertEquals("Selected Movesense not found",session.lastConnectionFailure);
+        waitFor(()->{
+            AtomicReference<String> text=new AtomicReference<>();
+            ui(()->text.set(((TextView)activity.findViewById(R.id.status)).getText().toString()));
+            return text.get().contains("Selected Movesense not found");
+        },3_000);
         ui(()->activity.findViewById(R.id.stop).performClick());
         assertServiceClosed(session);
+        assertFalse(session.error,session.error.contains("counters disagree"));
+        assertTrue(session.error,session.error.contains("Last connection failure: Selected Movesense not found"));
+        org.json.JSONObject completion=new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(
+            new java.io.File(session.folder,"completion.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
+        org.json.JSONObject assessment=new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(
+            new java.io.File(session.folder,"assessment.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
+        assertFalse(completion.getBoolean("ever_recorded"));
+        assertTrue(completion.getBoolean("writer_closed"));
+        assertEquals(0,completion.getJSONObject("received").getLong("ecg"));
+        assertEquals("NO_DATA",assessment.getString("driver_to_file"));
+        // Details remain available after the in-memory session is gone. Capture
+        // the chooser intent rather than sending anything to another app.
+        RecordingService.session=null;
+        AtomicReference<String> shared=new AtomicReference<>();
+        Instrumentation.ActivityMonitor monitor=new Instrumentation.ActivityMonitor(){
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if(Intent.ACTION_CHOOSER.equals(intent.getAction())) {
+                    Intent payload=intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                    shared.set(payload.getStringExtra(Intent.EXTRA_TEXT));
+                    return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED,null);
+                }
+                return null;
+            }
+        };
+        instrumentation.addMonitor(monitor);
+        try {
+            ui(()->activity.findViewById(R.id.share_details).performClick());
+            assertNotNull("Share button did not create session details",shared.get());
+            assertTrue(shared.get(),shared.get().contains(session.folder.getName()));
+            assertTrue(shared.get(),shared.get().contains("Selected Movesense not found"));
+            assertTrue(shared.get(),shared.get().contains("NO_DATA"));
+        }finally{instrumentation.removeMonitor(monitor);}
     }
 }
