@@ -6,8 +6,8 @@ android {
         applicationId = "org.ecghome.recorder.test"
         minSdk = 31
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -20,3 +20,9 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
+val verifyDebugApk by tasks.registering(Exec::class) {
+    dependsOn("packageDebug")
+    commandLine("python3", rootProject.file("../brainflow_driver/check_android_package.py"),
+        layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile)
+}
+tasks.matching { it.name == "assembleDebug" }.configureEach { finalizedBy(verifyDebugApk) }

@@ -22,6 +22,10 @@ ANDROID_HOME=/path/to/Android/Sdk android/gradlew -p android \
 The build stages patched upstream source separately from the Linux installation,
 compiles `arm64-v8a` and `x86_64`, and packages the native libraries, Java binding
 and SimpleBLE Android bridge. Use `--abis arm64-v8a` for a phone-only package.
+It also packages the pinned JNA 5.10.0 Android native libraries, matching the
+Java classes in BrainFlow. A clean rebuild must not depend on files left by
+an earlier build. Both AAR construction and APK assembly check every required
+native library and its CPU architecture, including `libjnidispatch.so`.
 The native minimum API is 31; Java bridge compilation uses an installed Android
 platform. Locally built shared libraries use 16 KiB ELF load alignment and static
 libc++. The bundled prebuilt JNA library is 64 KiB aligned on ARM64 and 4 KiB on
@@ -83,3 +87,25 @@ Android driver without starting Bluetooth, then feed simulated frames through
 the Android BrainFlow writer and verify them independently. They do not qualify
 physical phone Bluetooth, foreground lifecycle, screen-off recording or reconnects.
 Those require recordings with the actual sensor and phone.
+
+## Qualify and publish the exact APK
+
+With an authorized test emulator running and the APK/test APK built:
+
+```bash
+.venv/bin/python brainflow_driver/qualify_android.py --emulator emulator-5560 \
+  --output artifacts/android-qualification-UNIQUE \
+  --publish artifacts/apk-download/movesense.apk
+```
+
+The emulator must support every ABI declared by the APK; the current Google APIs
+x86-64 image also supports ARM64 native translation. The script snapshots the
+original installed packages/data before replacement, installs a pinned APK in
+each architecture, checks denial of Bluetooth permission, and runs seven device
+tests. Those exercise native loading, exact simulated file writing, invalid
+inputs, duplicate Start, rotation, background notification Stop and retries for
+an absent virtual sensor. Physical Bluetooth recording is not exercised.
+
+Publication happens only after every architecture passes. The served APK is a
+regular file, not a symlink to mutable build output. A failed or untested build
+cannot silently replace it. Qualification evidence includes the exact APK hash.

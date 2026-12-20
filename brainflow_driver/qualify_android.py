@@ -1,0 +1,159 @@
+"""Test the exact APK on an emulator in every packaged ABI before publishing it.
+
+Run only when emulator installation, permission changes and app tests are authorized.
+The recorder targets an absent virtual sensor; no physical sensor is used.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+from check_android_package import check_package
+
+PACKAGE = "org.ecghome.recorder.test"
+TEST_PACKAGE = PACKAGE + ".test"
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--emulator", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--publish", type=Path)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    output = args.output.resolve(); output.mkdir(parents=True, exist_ok=False)
+    adb = [str(root / ".android-build/sdk/platform-tools/adb"), "-s", args.emulator]
+
+    def command(*arguments, check=True, timeout=30):
+        result = subprocess.run([*adb, *arguments], capture_output=True, timeout=timeout)
+        if check and result.returncode:
+            raise RuntimeError(result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace"))
+        return result.stdout
+
+    if not args.emulator.startswith("emulator-") or command("shell", "getprop", "ro.kernel.qemu").strip() != b"1":
+        raise RuntimeError("An Android emulator is required; refusing a physical phone")
+    for _ in range(120):
+        if command("shell", "getprop", "sys.boot_completed").strip() == b"1":
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("Test emulator did not finish booting")
+    apk = output / "candidate.apk"; test_apk = output / "instrumentation.apk"
+    shutil.copy2(root / "android/app/build/outputs/apk/debug/app-debug.apk", apk)
+    shutil.copy2(root / "android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk", test_apk)
+    contents = check_package(apk)
+    supported = command("shell", "getprop", "ro.product.cpu.abilist").decode().strip().split(",")
+    if not set(contents["abis"]).issubset(supported):
+        raise RuntimeError(f"Emulator supports {supported}; package requires {contents['abis']}")
+    report = {"apk_sha256": sha(apk), "test_apk_sha256": sha(test_apk), "native_package": contents,
+              "emulator": args.emulator, "results": {}, "passed": False, "physical_sensor_commands": False}
+
+    def snapshot(folder):
+        folder.mkdir(parents=True)
+        for package in (PACKAGE, TEST_PACKAGE):
+            target = folder / package; target.mkdir()
+            (target / "package.txt").write_bytes(command("shell", "dumpsys", "package", package))
+            paths = command("shell", "pm", "path", package, check=False).decode().splitlines()
+            for index, path in enumerate(paths):
+                command("pull", path.removeprefix("package:"), str(target / f"installed-{index}.apk"))
+            if paths:
+                (target / "internal.tar").write_bytes(command("exec-out", "run-as", package, "tar", "-cf", "-", "."))
+                external = f"/sdcard/Android/data/{package}/files"
+                exists = command("shell", "run-as", package, "sh", "-c", f"test -d {external} && echo yes", check=False)
+                if exists.strip() == b"yes":
+                    (target / "external.tar").write_bytes(command("exec-out", "run-as", package, "tar", "-cf", "-", "-C", external, "."))
+        (folder / "activity.txt").write_bytes(command("shell", "dumpsys", "activity", "activities"))
+        (folder / "bluetooth.txt").write_bytes(command("shell", "dumpsys", "bluetooth_manager"))
+        (folder / "screen.png").write_bytes(command("exec-out", "screencap", "-p"))
+        (folder / "plan.json").write_text(json.dumps({"changes": ["Install candidate APK and test APK in selected ABI",
+            "Stop only the test recorder before installation", "Exercise denied then granted Bluetooth permissions",
+            "Run native and real activity/service tests against absent virtual sensor"]}, indent=2))
+
+    def hierarchy(file):
+        remote = f"/data/local/tmp/ecg-qualification-{time.monotonic_ns()}.xml"
+        exists = command("shell", "sh", "-c", f"test -e {remote} && echo exists", check=False)
+        if exists.strip():
+            raise RuntimeError("UI snapshot path already exists")
+        file.with_suffix(".plan.json").write_text(json.dumps({"temporary_path": remote, "original": "absent"}))
+        command("shell", "uiautomator", "dump", remote)
+        xml = command("exec-out", "cat", remote).decode()
+        file.write_text(xml)
+        command("shell", "rm", remote)
+        return ET.fromstring(xml)
+
+    def tap(node):
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+        command("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+
+    try:
+        for abi in contents["abis"]:
+            case = output / abi; case.mkdir()
+            snapshot(case / "before-install")
+            print(f"Installing and qualifying {abi}", flush=True)
+            command("shell", "am", "force-stop", PACKAGE)
+            command("install", "-r", "--abi", abi, str(apk))
+            command("install", "-r", str(test_apk))
+            package = command("shell", "dumpsys", "package", PACKAGE).decode()
+            (case / "installed-package.txt").write_text(package)
+            if f"primaryCpuAbi={abi}" not in package:
+                raise RuntimeError(f"Installed process architecture is not {abi}")
+            snapshot(case / "before-permissions")
+            for permission in ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT"):
+                command("shell", "pm", "revoke", PACKAGE, "android.permission." + permission)
+            command("shell", "am", "start", "-W", "-f", "0x10008000", "-n", PACKAGE + "/org.ecghome.recorder.MainActivity")
+            ui = hierarchy(case / "permission-before.xml")
+            tap(next(n for n in ui.iter("node") if n.get("resource-id") == PACKAGE + ":id/start"))
+            ui = hierarchy(case / "permission-dialog.xml")
+            deny = next((n for n in ui.iter("node") if n.get("resource-id", "").rsplit("/", 1)[-1]
+                         in ("permission_deny_button", "permission_deny_and_dont_ask_again_button")), None)
+            if deny is not None:
+                tap(deny)
+            # A prior permanent denial returns directly to the same app message.
+            ui = hierarchy(case / "permission-denied.xml")
+            if not any(n.get("text") == "Bluetooth permission required" for n in ui.iter("node")):
+                raise RuntimeError("Permission denial did not produce the expected app message")
+            (case / "permission-denied.png").write_bytes(command("exec-out", "screencap", "-p"))
+            for permission in ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT"):
+                command("shell", "pm", "grant", PACKAGE, "android.permission." + permission)
+            if int(command("shell", "getprop", "ro.build.version.sdk")) >= 33:
+                command("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+            log = command("shell", "am", "instrument", "-w", "-e", "expected_abi", abi,
+                          TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
+            (case / "instrumentation.txt").write_bytes(log)
+            text = log.decode(errors="replace")
+            if "OK (7 tests)" not in text or "FAILURES!!!" in text:
+                raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
+            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 7,
+                "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}
+            print(f"{abi}: permission-denial flow and all 7 installed-app tests passed", flush=True)
+        if sha(apk) != report["apk_sha256"]:
+            raise RuntimeError("Candidate changed during qualification")
+        report["passed"] = True
+        if args.publish:
+            destination = args.publish.absolute()
+            if destination.is_symlink():
+                raise RuntimeError("Download must be a regular APK file, not a symlink")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                shutil.copy2(destination, output / "previous-download.apk")
+            staged = destination.with_suffix(".apk.partial")
+            shutil.copy2(apk, staged); staged.replace(destination)
+            report["published"] = str(destination)
+    except Exception as failure:
+        report["error"] = str(failure)
+        raise
+    finally:
+        (output / "qualification.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

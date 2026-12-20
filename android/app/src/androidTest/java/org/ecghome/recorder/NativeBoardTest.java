@@ -13,6 +13,14 @@ import java.security.MessageDigest;
 
 @RunWith(AndroidJUnit4.class)
 public class NativeBoardTest {
+    @Test public void allPackagedNativeDependenciesLoadInSelectedArchitecture()throws Exception {
+        String abi=InstrumentationRegistry.getArguments().getString("expected_abi",android.os.Build.SUPPORTED_ABIS[0]);
+        String directory=InstrumentationRegistry.getInstrumentation().getTargetContext().getApplicationInfo().nativeLibraryDir;
+        assertTrue(directory,directory.endsWith("/"+(abi.equals("arm64-v8a")?"arm64":abi)));
+        for(String library:new String[]{"jnidispatch","simpleble-c","BoardController","DataHandler","MLModule"})
+            System.loadLibrary(library);
+        assertEquals(8,com.sun.jna.Native.POINTER_SIZE);
+    }
     @Test public void nativeDriverLoadsAndPreparesWithoutBluetooth()throws Exception {
         File evidence=new File(InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir(),"native-evidence-"+System.nanoTime());
         assertTrue(evidence.mkdir());
