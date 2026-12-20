@@ -93,6 +93,14 @@ extern "C" SIMPLECBLE_EXPORT const char *gsp_simpleble_last_error(void);
 thread_local std::string gsp_error;
 extern "C" const char *gsp_simpleble_last_error(void) { return gsp_error.c_str(); }
 ''')
+    # Resolve app bridge classes while called from Java, before native workers
+    # attach with only Android's boot class loader available to FindClass.
+    advanced = "third_party/SimpleBLE/simpleble/src/frontends/base/Advanced.cpp"
+    original = upstream_text(advanced).replace('#include "simplejni/VM.hpp"',
+        '#include "simplejni/VM.hpp"\n#include "simplejni/Registry.hpp"')
+    original = original.replace('void set_jvm(JavaVM* jvm) { SimpleJNI::VM::jvm(jvm); }',
+        'void set_jvm(JavaVM* jvm) { SimpleJNI::VM::jvm(jvm); SimpleJNI::Registrar::get().preload(SimpleJNI::VM::env()); }')
+    write_source(source / advanced, original)
     for file, names in (("adapter.cpp", ("scan_start", "scan_stop")),
                         ("peripheral.cpp", ("connect", "disconnect", "read_descriptor", "notify", "unsubscribe", "write_request"))):
         original = upstream_text(f"third_party/SimpleBLE/simplecble/src/{file}")
