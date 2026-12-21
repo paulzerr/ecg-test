@@ -1,6 +1,7 @@
 """Lossless native words and batch timing inside BrainFlow's text recordings."""
 
 from collections import Counter
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -162,15 +163,25 @@ def visible_boundary(path: Path) -> dict | None:
 
 
 def check_brainflow_session(path: Path) -> dict:
-    with session_lock(Path(path)):
+    with nullcontext() if Path(path).is_file() else session_lock(Path(path)):
         return _check_brainflow_session(Path(path))
 
 
 def _check_brainflow_session(path: Path) -> dict:
     """Compare saved native bytes AND metadata with independent driver hashes/totals."""
     path = Path(path)
-    metadata = json.loads((path / "metadata.json").read_text())
-    completion = json.loads((path / "completion.json").read_text()) if (path / "completion.json").exists() else None
+    prefix = ""
+    if path.is_file():
+        report = json.loads(path.read_text())
+        if report.get("format") != "ecg-home-session-1":raise ValueError("Unknown recording JSON format")
+        name = report["name"]
+        if not name or Path(name).name != name:raise ValueError("Invalid recording basename")
+        prefix = name + "_"
+        metadata, completion = report["metadata"], report.get("completion")
+        path = path.parent
+    else:
+        metadata = json.loads((path / "metadata.json").read_text())
+        completion = json.loads((path / "completion.json").read_text()) if (path / "completion.json").exists() else None
     family = metadata.get("sensor_family", "movesense")
     clock_to_ms = 1e-6 if family == "polar" else 1
     streams = {}
@@ -191,7 +202,7 @@ def _check_brainflow_session(path: Path) -> dict:
         segment_rates = []
         error = None
         try:
-            for batch, index, number, generation in file_batches(path / f"{key}.tsv", key, family):
+            for batch, index, number, generation in file_batches(path / f"{prefix}{key}.tsv", key, family):
                 batch.validate({key: Stream(**settings)})
                 digest.update(fingerprint(batch, index, number, generation))
                 if settings["encoding"] == "float32le":

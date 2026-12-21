@@ -46,6 +46,13 @@ public class PhysicalRecordingTest {
     private JSONObject read(File file)throws Exception {
         return new JSONObject(new String(Files.readAllBytes(file.toPath()),StandardCharsets.UTF_8));
     }
+    private JSONObject readPublicReport()throws Exception {
+        android.net.Uri uri=android.net.Uri.parse(RecordingFiles.preferences(context).getString("last_report",null));
+        try(InputStream input=context.getContentResolver().openInputStream(uri);ByteArrayOutputStream data=new ByteArrayOutputStream()) {
+            byte[] buffer=new byte[8192];int size;while((size=input.read(buffer))!=-1)data.write(buffer,0,size);
+            return new JSONObject(data.toString(StandardCharsets.UTF_8.name()));
+        }
+    }
     @Before public void before()throws Exception {
         sensor=InstrumentationRegistry.getArguments().getString("physical_sensor");
         Assume.assumeTrue("Specify physical_sensor to authorize real recording",sensor!=null&&!sensor.isEmpty());
@@ -88,7 +95,7 @@ public class PhysicalRecordingTest {
             assertEquals("Device found",activity.findViewById(R.id.device_lamp).getContentDescription());
             assertTrue(((TextView)activity.findViewById(R.id.details)).getText().toString().contains(session.folder.getName()));
         });
-        assertTrue(session.folder.getName(),session.folder.getName().matches("movesense_hr2_[0-9]{8}_[0-9]{6}_[0-9]{3}\\.brainflow"));
+        assertTrue(session.files.name,session.files.name.matches("movesense_hr2_[0-9]{8}_[0-9]{6}_[0-9]{3}"));
         return session;
     }
     private void healthy(RecordingSession session,long milliseconds)throws Exception {
@@ -100,8 +107,10 @@ public class PhysicalRecordingTest {
         waitFor(()->session.finished,40_000);
         assertEquals(session.error,"stopped",session.state);assertFalse(session.writerOpen);
         waitFor(()->{AtomicReference<Boolean> ready=new AtomicReference<>();ui(()->ready.set("Start recording".contentEquals(((Button)activity.findViewById(R.id.start)).getText())));return ready.get();},5000);
-        JSONObject assessment=read(new File(session.folder,"assessment.json"));
+        JSONObject assessment=session.report.getJSONObject("assessment");
         assertEquals(assessment.toString(),"PASS",assessment.getString("driver_to_file"));
+        assertTrue(assessment.toString(),assessment.getDouble("recording_timeline_seconds_estimated")>0);
+        assertTrue(assessment.getJSONObject("streams").getJSONObject("ecg").getJSONObject("quality").has("gap_percent_of_recording_estimated"));
         assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("ecg").getLong("samples")>0);
         return assessment;
     }
@@ -135,8 +144,10 @@ public class PhysicalRecordingTest {
         }
         assertTrue("Missing notification Stop",sent);waitFor(()->session.finished,40_000);
         assertEquals(session.error,"stopped",session.state);assertFalse(session.writerOpen);
-        JSONObject assessment=read(new File(session.folder,"assessment.json"));
+        JSONObject assessment=session.report.getJSONObject("assessment");
         assertEquals(assessment.toString(),"PASS",assessment.getString("driver_to_file"));
+        assertTrue(assessment.toString(),assessment.getDouble("recording_timeline_seconds_estimated")>0);
+        assertTrue(assessment.getJSONObject("streams").getJSONObject("ecg").getJSONObject("quality").has("gap_percent_of_recording_estimated"));
         assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("ecg").getLong("samples")>=25_000);
         assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("acc").getLong("samples")>=5_000);
     }
@@ -149,7 +160,7 @@ public class PhysicalRecordingTest {
             waitFor(()->session.state.equals("recording")||session.finished,65_000);assertFalse(session.error,session.finished);
         }
         Thread.sleep(10_000);stop(session);
-        JSONArray segments=new JSONArray(new String(Files.readAllBytes(new File(session.folder,"segments.json").toPath()),StandardCharsets.UTF_8));
+        JSONArray segments=session.report.getJSONArray("segments");
         assertTrue(segments.toString(),segments.length()>=3);
     }
     @Test public void cEcgOnlyDiagnosticsThenAnotherNormalStart()throws Exception {
@@ -158,17 +169,19 @@ public class PhysicalRecordingTest {
             ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(true);
         });
         RecordingSession first=start();Thread.sleep(10_000);stop(first);
-        assertFalse(new File(first.folder,"acc.tsv").exists());assertTrue(new File(first.folder,"debug.jsonl").length()>0);
+        assertFalse(first.files.dataUris.containsKey("acc"));assertTrue(readPublicReport().getJSONArray("diagnostics_log").length()>0);
+        assertFalse("Finalized private journal remains",first.folder.exists());
         ui(()->{
             ((EditText)activity.findViewById(R.id.acc_rate)).setText("104");
             ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(false);
         });
         RecordingSession second=start();Thread.sleep(10_000);stop(second);
-        assertNotEquals(first.folder,second.folder);assertFalse(new File(second.folder,"debug.jsonl").exists());
+        assertNotEquals(first.folder,second.folder);assertFalse(readPublicReport().has("diagnostics_log"));assertEquals(2,second.files.dataUris.size());
     }    @Test public void dIdleDiscoveryThenShortRecording()throws Exception {
         bluetooth(true);
         waitFor(()->{AtomicReference<Boolean> found=new AtomicReference<>();ui(()->found.set("Device found".equals(activity.findViewById(R.id.device_lamp).getContentDescription())));return found.get();},30_000);
-        ui(()->{activity.findViewById(R.id.settings).performClick();assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.settings_panel).getVisibility());activity.findViewById(R.id.apply_settings).performClick();});
+        ui(()->{Button toggle=activity.findViewById(R.id.toggle_terminal);if(toggle.getText().toString().equals("Show terminal"))toggle.performClick();
+            activity.findViewById(R.id.settings).performClick();assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.settings_panel).getVisibility());activity.findViewById(R.id.apply_settings).performClick();});
         RecordingSession session=start();healthy(session,10_000);
         ui(()->{
             assertFalse(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("00:00:00"));

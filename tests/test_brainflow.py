@@ -110,6 +110,24 @@ class BrainFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["upstream_sample_loss"], "UNKNOWN")
         self.assertFalse((session.path / "debug.jsonl").exists())
 
+    async def test_flat_android_recording_checks_without_creating_extra_files(self):
+        import shutil
+        _, session, _ = await self.capture()
+        flat = Path(self.folder.name) / "flat"
+        flat.mkdir()
+        name = "movesense_hr2_20261221_120000_007"
+        for stream in ("ecg", "acc"):
+            shutil.copyfile(session.path / f"{stream}.tsv", flat / f"{name}_{stream}.tsv")
+        report = flat / f"{name}_session.json"
+        report.write_text(json.dumps({"format": "ecg-home-session-1", "name": name,
+            "metadata": json.loads((session.path / "metadata.json").read_text()),
+            "completion": json.loads((session.path / "completion.json").read_text())}))
+        self.assertEqual(check_brainflow_session(report)["driver_to_file"], "PASS")
+        self.assertEqual(len(list(flat.iterdir())), 3)
+        ecg = flat / f"{name}_ecg.tsv"
+        ecg.write_text(ecg.read_text().split("\n", 1)[1])
+        self.assertEqual(check_brainflow_session(report)["driver_to_file"], "FAIL")
+
     async def test_public_check_refuses_an_active_writer(self):
         session = await self.start_session()
         await session.wait_ready(4)

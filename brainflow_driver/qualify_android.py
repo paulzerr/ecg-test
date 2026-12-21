@@ -14,6 +14,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from check_android_package import check_package
+from android_folder_picker import select_folder
 
 PACKAGE = "org.ecghome.recorder.test"
 TEST_PACKAGE = PACKAGE + ".test"
@@ -143,6 +144,7 @@ def main() -> None:
             (case / "installed-package.txt").write_text(package)
             if f"primaryCpuAbi={abi}" not in package:
                 raise RuntimeError(f"Installed process architecture is not {abi}")
+            select_folder(adb,case/"recording-folder")
             if not args.no_backup:snapshot(case / "before-permissions")
             for permission in ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT"):
                 command("shell", "pm", "revoke", PACKAGE, "android.permission." + permission)
@@ -164,15 +166,15 @@ def main() -> None:
             if int(command("shell", "getprop", "ro.build.version.sdk")) >= 33:
                 command("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
             log = command("shell", "am", "instrument", "-w", "-e", "expected_abi", abi,
-                          "-e", "class", "org.ecghome.recorder.AppFlowTest,org.ecghome.recorder.NativeBoardTest",
+                          "-e", "class", "org.ecghome.recorder.StorageTest,org.ecghome.recorder.NativeBoardTest,org.ecghome.recorder.AppFlowTest",
                           TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
             (case / "instrumentation.txt").write_bytes(log)
             text = log.decode(errors="replace")
-            if "OK (11 tests)" not in text or "FAILURES!!!" in text:
+            if "OK (15 tests)" not in text or "FAILURES!!!" in text:
                 raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
-            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 11,
+            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 15,
                 "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}
-            print(f"{abi}: permission-denial flow and all 11 installed-app tests passed", flush=True)
+            print(f"{abi}: permission-denial flow and all 15 installed-app tests passed", flush=True)
         if sha(apk) != report["apk_sha256"]:
             raise RuntimeError("Candidate changed during qualification")
         report["passed"] = True

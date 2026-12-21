@@ -12,4 +12,6 @@
     <item type="id" name="details" />
     <item type="id" name="device_lamp" />
     <item type="id" name="permissions" />
+    <item type="id" name="recording_location" />
+    <item type="id" name="toggle_terminal" />
 </resources>

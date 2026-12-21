@@ -81,6 +81,35 @@ def main() -> None:
     ble_cpp_path = "src/board_controller/ble_lib_board.cpp"
     def upstream_text(path: str) -> str:
         return subprocess.check_output(["git", "-C", str(upstream), "show", f"{COMMIT}:{path}"]).decode()
+    # Android folder grants provide handles; reopening them with fopen(O_CREAT)
+    # is blocked by SELinux. Keep BrainFlow's writer, duplicate the granted FD.
+    path = "src/board_controller/file_streamer.cpp"
+    original = upstream_text(path)
+    anchor = "    fp = fopen (file, file_mode);"
+    if original.count(anchor) != 1:raise RuntimeError("Unexpected BrainFlow file writer")
+    replacement = r'''#ifdef __ANDROID__
+    if (strncmp (file, "/proc/self/fd/", 14) == 0)
+    {
+        char *end = nullptr;
+        errno = 0;
+        long number = strtol (file + 14, &end, 10);
+        if (errno || end == file + 14 || *end || number < 0 || number > INT_MAX)
+            return (int)BrainFlowExitCodes::INVALID_ARGUMENTS_ERROR;
+        int descriptor = dup ((int)number);
+        if (descriptor < 0) return (int)BrainFlowExitCodes::GENERAL_ERROR;
+        if (file_mode[0] == 'w' &&
+            (ftruncate (descriptor, 0) || lseek (descriptor, 0, SEEK_SET) < 0))
+        {
+            close (descriptor);
+            return (int)BrainFlowExitCodes::GENERAL_ERROR;
+        }
+        fp = fdopen (descriptor, file_mode);
+        if (!fp) close (descriptor);
+    }
+    else
+#endif
+    fp = fopen (file, file_mode);'''
+    write_source(source / path, '#ifdef __ANDROID__\n#include <unistd.h>\n#include <stdlib.h>\n#include <errno.h>\n#include <limits.h>\n#endif\n' + original.replace(anchor, replacement))
     # Keep the actual OS exception across the C API's success/failure boundary.
     capi = source / "third_party/SimpleBLE/simplecble/src"
     write_source(capi / "gsp_error.h", '''#pragma once

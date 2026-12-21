@@ -42,16 +42,20 @@ original Apache 2.0 license notices.
 
 Install the APK on a physical Android 12+ phone. Close other sensor apps, grant
 Bluetooth permissions, open **Settings**, enter the serial/address and requested
-rates, then Apply and Start. Diagnostics is in Settings. The lamp indicates a recent
+rates and choose a recording folder, then Apply and Start. The folder choice is
+required before the first recording and persists across launches. Android grants
+access only to the selected folder; broad storage permission is unnecessary.
+Diagnostics is in Settings. The lamp indicates a recent
 matching advertisement while idle, or an active device connection during acquisition.
 The main button is disabled while starting, then becomes Stop after recording begins.
 The notification Stop action also cancels startup/retries. The timer begins with
 fresh committed output and includes any later reconnect downtime. A scrollable
-terminal panel shows Bluetooth/device information, aggregate counters, connection
-events, verification and the recording path. It contains no individual samples.
+terminal panel appends numbered, timestamped Bluetooth/device, connection, file
+and verification messages in order. Existing lines never change. A single
+Show terminal / Hide terminal button controls visibility. It contains no individual samples.
 ACC 0 disables acceleration. Unsupported settings fail explicitly. Diagnostics
-adds a separate bounded raw-packet log; normal recording uses the same measurement
-path without this log.
+adds a bounded raw-packet log inside the final session JSON; normal recording
+uses the same measurement path without this log.
 
 A foreground service owns the recording and a renewed partial wake lock keeps
 its CPU work active when the screen is off. Closing the activity does not Stop.
@@ -70,24 +74,40 @@ reason. An empty recording is reported as `NO_DATA`; zero samples do not imply
 that independent counters disagree. A true disagreement includes the actual
 received, accepted, written and rejected sample counts in its error.
 
-Each recording creates a new `.brainflow` directory under the app's external
-files/`recordings` directory. The screen shows its exact path. ECG/ACC TSV files
-are the recordings themselves. Metadata includes process identity, readable host
-boot identity (null when Android denies it), requested rates and the driver build.
-Original settings and subscription plans are saved before acquisition. Connection
-attempts and recording segments are retained. Sensor boot identity remains unknown.
-Names use `movesense_hr2_yyyyMMdd_HHmmss_NNN.brainflow` (local phone time;
-three random digits, collision checked). This suffix is our session-directory
-convention, not a proprietary BrainFlow file type. `ecg.tsv` and `acc.tsv` are
-plain tab-separated text; retain their metadata to interpret columns and clocks.
-The terminal replaces the old share-details action. Reopening shows the most
-recent saved outcome and its path.
+Each recording writes directly into the selected folder. ECG + ACC produces
+three files: `movesense_hr2_yyyyMMdd_HHmmss_NNN_ecg.tsv`, the corresponding
+`_acc.tsv`, and `_session.json`. ECG alone produces two files. Names use local
+phone time and three random digits, collision checked. TSVs contain original
+BrainFlow rows with no conversion or resampling. The JSON defines all columns,
+units, clock fields, requested rates, driver/process/host identity, original
+device settings, connection attempts and segments. Sensor boot identity remains
+unknown. Startup samples are retained; no automatic trimming occurs.
+
+Android's folder picker grants access to the chosen directory. The app holds
+seekable descriptors for the public TSVs. A small Android-specific extension to
+BrainFlow's file writer duplicates the granted descriptor and passes it to
+`fdopen`, avoiding an Android-blocked pathname reopen. Readiness and verification
+open independent read handles through the same Android folder grant. Reads do
+not share the writer's file position. Providers without seekable
+files fail explicitly. A private working journal holds lifecycle and diagnostic
+information during acquisition. Finalization merges it into the single public
+JSON and removes the private journal. The public JSON is named
+`_session.partial.json` until finalization. A crash retains that unfinished file
+and the journal; it is not reported as a verified recording.
 
 Stop fences input, closes the native writer and then checks exact values,
 original timestamps, sequences and independent counts/hashes. Files are synced
-after close. `completion.json` records lifecycle state; `assessment.json` records
-verification separately. A failure is explicit; a gap-free sensor timeline is
-not implied by a matching file. Long ECG batch intervals are reported separately.
+after close. The JSON retains lifecycle and verification results, observed rates,
+per-stream estimated gaps and their locations, total/longest gap duration,
+estimated missing samples and percentage of the recording timeline. Its timeline
+includes reconnect downtime and excludes waiting before the first sample.
+Within a connection, timing uses device batch anchors and measured sample period;
+between connections, it uses host receipt times. Clock uncertainty, timing
+resolution and the gap detection rule are recorded. These estimates do not prove
+that the sensor delivered every sample: the sensor has no packet sequence counter.
+Requested ACC104 recording at measured 100Hz is not counted as 4% sample loss.
+The Python `check_brainflow_session` checker accepts either this final session
+JSON or a legacy session directory without creating extra files in flat folders.
 
 No periodic fsync or crash-loss bound is claimed. A killed process leaves an
 unfinished recording; a later Start creates a new session. There is no automatic
@@ -107,12 +127,16 @@ android/gradlew -p android connectedDebugAndroidTest
 ```
 
 JVM tests exercise exact int32/float32 words, non-finite values, clocks, readiness,
-truncation, corruption, missing tails and Stop during blocked metadata persistence.
+truncation, corruption, missing tails, measured rates, known timing gaps, clock
+wraparound, reconnects and Stop during blocked metadata persistence.
 Instrumented tests load the real native
 Android driver without starting Bluetooth, then feed simulated frames through
 the Android BrainFlow writer and verify them independently. App-flow tests cover
 permission denial, input errors, rotation, notification Stop, retrying an absent
-address, interrupted sessions and refusing Start after an unclosed writer. No
+address, interrupted sessions, required folder selection, append-only terminal
+visibility and refusing Start after an unclosed writer. Storage tests write
+through the actual Android folder grant and check direct public file visibility,
+final JSON consolidation and private journal removal. No
 virtual Movesense peripheral is used.
 
 With a real phone and worn Movesense attached/available, explicitly run:
@@ -155,8 +179,8 @@ With an authorized test emulator running and the APK/test APK built:
 The emulator must support every ABI declared by the APK; the current Google APIs
 x86-64 image also supports ARM64 native translation. Unless `--no-backup` was
 explicitly requested, the script snapshots installed packages/data first. It installs a pinned APK in
-each architecture, checks denial of Bluetooth permission, and runs eleven device
-tests. Those exercise native loading, exact simulated file writing, invalid
+each architecture, selects the recording folder through Android's picker, checks denial of Bluetooth
+permission, and runs fifteen device tests. Those exercise native loading, exact simulated file writing, invalid
 inputs, duplicate Start, rotation, background notification Stop and retries for
 an absent address, interrupted-session visibility and unclosed-writer protection.
 Physical Bluetooth recording is exercised separately on the actual phone.

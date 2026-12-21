@@ -45,7 +45,7 @@ public class AppFlowTest {
         ui(()->{activity.findViewById(R.id.start).performClick();if(twice)activity.findViewById(R.id.start).performClick();});
         waitFor(()->RecordingService.session!=null && RecordingService.session!=before,5_000);
         RecordingSession session=RecordingService.session;
-        waitFor(()->session.folder!=null && (!session.state.equals("starting") || session.finished),5_000);
+        waitFor(()->session.finished || (session.folder!=null && !session.state.equals("starting")),5_000);
         assertFalse("Start failed: "+session.error,session.finished);
         assertNull(session.error);
         Thread.sleep(600);ui(()->{assertFalse(activity.findViewById(R.id.start).isEnabled());assertEquals("Starting recording",((Button)activity.findViewById(R.id.start)).getText().toString());});
@@ -119,10 +119,8 @@ public class AppFlowTest {
         assertServiceClosed(session);
         assertFalse(session.error,session.error.contains("counters disagree"));
         assertTrue(session.error,session.error.contains("Last connection failure: Selected Movesense not found"));
-        org.json.JSONObject completion=new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(
-            new java.io.File(session.folder,"completion.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
-        org.json.JSONObject assessment=new org.json.JSONObject(new String(java.nio.file.Files.readAllBytes(
-            new java.io.File(session.folder,"assessment.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
+        org.json.JSONObject completion=session.report.getJSONObject("completion");
+        org.json.JSONObject assessment=session.report.getJSONObject("assessment");
         assertFalse(completion.getBoolean("ever_recorded"));
         assertTrue(completion.getBoolean("writer_closed"));
         assertEquals(0,completion.getJSONObject("received").getLong("ecg"));
@@ -144,18 +142,18 @@ public class AppFlowTest {
         ui(()->assertTrue(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("rates")));
     }
     @Test public void unfinishedSessionIsVisibleAfterReopen()throws Exception {
-        java.io.File folder=new java.io.File(instrumentation.getTargetContext().getExternalFilesDir(null),
-            "recordings/9223372036854775807_test-"+System.nanoTime()+".brainflow");
-        assertTrue(folder.mkdirs());RecordingSession previous=RecordingService.session;
+        android.content.SharedPreferences values=RecordingFiles.preferences(instrumentation.getTargetContext());
+        java.util.Map<String,?> before=values.getAll();RecordingSession previous=RecordingService.session;
         try {
+            values.edit().putString("last_state","recording").putString("last_name","interrupted-test").apply();
             RecordingService.session=null;ui(()->activity.recreate());
-            waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
-            Thread.sleep(1200);
-            ui(()->{
-                String text=((TextView)activity.findViewById(R.id.details)).getText().toString();
-                assertTrue(text,text.contains("Previous recording was interrupted"));assertTrue(text,text.contains(folder.getName()));
-            });
-        }finally{RecordingService.session=previous;assertTrue(folder.delete());}
+            waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();Thread.sleep(700);
+            ui(()->{String text=((TextView)activity.findViewById(R.id.details)).getText().toString();
+                assertTrue(text,text.contains("Previous recording was interrupted"));assertTrue(text,text.contains("interrupted-test"));});
+        }finally{
+            RecordingService.session=previous;android.content.SharedPreferences.Editor restore=values.edit().clear();
+            for(java.util.Map.Entry<String,?> value:before.entrySet())restore.putString(value.getKey(),value.getValue().toString());restore.commit();
+        }
     }
     @Test public void unclosedWriterBlocksAnotherStart()throws Exception {
         RecordingSession previous=RecordingService.session;
@@ -178,6 +176,34 @@ public class AppFlowTest {
         ui(()->activity.recreate());waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
         ui(()->{assertTrue(((CheckBox)activity.findViewById(R.id.diagnostics)).isChecked());
             ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(false);activity.findViewById(R.id.apply_settings).performClick();});
+    }
+    @Test public void folderIsRequiredBeforeAnySessionStarts()throws Exception {
+        android.content.SharedPreferences values=RecordingFiles.preferences(instrumentation.getTargetContext());
+        String location=values.getString(RecordingFiles.LOCATION,null);assertNotNull(location);
+        RecordingSession before=RecordingService.session;
+        try {
+            values.edit().remove(RecordingFiles.LOCATION).commit();ui(()->activity.recreate());
+            waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
+            ui(()->{assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.settings_panel).getVisibility());
+                activity.findViewById(R.id.start).performClick();
+                assertTrue(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("Choose a recording folder"));});
+            assertSame(before,RecordingService.session);
+        }finally{values.edit().putString(RecordingFiles.LOCATION,location).commit();}
+    }
+    @Test public void terminalOnlyAppendsAndCanBeHidden()throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> prefix=new java.util.concurrent.atomic.AtomicReference<>();
+        ui(()->prefix.set(((TextView)activity.findViewById(R.id.details)).getText().toString()));
+        String message="chronology-check-"+System.nanoTime();TerminalLog.add(message);Thread.sleep(700);
+        ui(()->{
+            String text=((TextView)activity.findViewById(R.id.details)).getText().toString();
+            assertTrue(text.startsWith(prefix.get()));assertTrue(text.contains(message));
+            Button toggle=activity.findViewById(R.id.toggle_terminal);
+            if(toggle.getText().toString().equals("Hide terminal"))toggle.performClick();
+            assertEquals(android.view.View.GONE,activity.findViewById(R.id.status_scroll).getVisibility());
+            assertEquals("Show terminal",toggle.getText().toString());toggle.performClick();
+            assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.status_scroll).getVisibility());
+            assertEquals("Hide terminal",toggle.getText().toString());
+        });
     }
 
 }
