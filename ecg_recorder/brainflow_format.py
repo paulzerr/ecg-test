@@ -262,7 +262,7 @@ def _check_brainflow_session(path: Path) -> dict:
             error = str(failure)
         if first and last and segment_clock_valid and segment_elapsed_ms > 0:
             segment_rates.append((last[1] - first[1] + (last[0].count - first[0].count if family == "polar" else 0)) * 1000 / segment_elapsed_ms)
-        expected = completion["accepted"].get(key) if completion else None
+        expected = completion.get("accepted", {}).get(key) if completion else None
         observed = {"samples": samples, "batches": batches, "sha256": digest.hexdigest()}
         equal = completion is not None and observed == expected and not error
         native = (completion.get("native") or {}) if completion else {}
@@ -271,7 +271,11 @@ def _check_brainflow_session(path: Path) -> dict:
         received = completion.get("received", {}).get(key, 0) if completion else None
         rejected = completion.get("rejected", {}).get(key, 0) if completion else None
         forwarded = completion.get("forwarded", {}).get(key, 0) if completion else None
-        reconciled = (equal and native_count == samples and native_batches == batches
+        cancelled_before_acquisition = (completion is not None and completion.get("state") == "cancelled"
+                                       and completion.get("acquisition_started") is False and samples == 0
+                                       and batches == 0 and equal)
+        reconciled = (equal and ((native_count == samples and native_batches == batches)
+                                or cancelled_before_acquisition)
                       and received == samples and forwarded == samples and rejected == 0)
         streams[key] = {**observed, "file_integrity": "FAIL" if error else "PASS",
                         "driver_to_file": ("PASS" if reconciled else "FAIL") if completion else "UNKNOWN",
@@ -286,8 +290,10 @@ def _check_brainflow_session(path: Path) -> dict:
                         "upstream_sample_loss": "UNKNOWN"}
     passed = bool(streams) and all(value["driver_to_file"] == "PASS" and value["samples"] > 0
                                    for value in streams.values())
+    no_data = (completion is not None and completion.get("state") == "cancelled" and bool(streams)
+               and all(v["driver_to_file"] == "PASS" and v["samples"] == 0 for v in streams.values()))
     return {"file_integrity": "PASS" if all(v["file_integrity"] == "PASS" for v in streams.values()) else "FAIL",
-            "driver_to_file": "UNKNOWN" if completion is None else "PASS" if passed else "FAIL",
+            "driver_to_file": "UNKNOWN" if completion is None else "PASS" if passed else "NO_DATA" if no_data else "FAIL",
             "completion": "UNKNOWN" if completion is None else completion["state"],
             "error": None if completion is None else completion["error"], "streams": streams,
             "upstream_sample_loss": "UNKNOWN", "durability": "No periodic fsync guarantee from stock BrainFlow writer"}

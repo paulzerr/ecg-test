@@ -29,6 +29,10 @@ class MovesenseNativeBoard : public CheckedBoard
     std::mutex state_mutex;
     std::condition_variable changed;
     std::atomic<bool> running {false};
+    bool managed_connection = false, measuring = false, measurement_requested = false;
+    std::array<uint8_t,2> subscriptions {};
+    uint32_t ecg_count = 0;
+    size_t stop_incomplete_fragments = 0;
     std::thread worker;
     simpleble_adapter_t adapter = nullptr;
     simpleble_peripheral_t peripheral = nullptr;
@@ -115,8 +119,8 @@ class MovesenseNativeBoard : public CheckedBoard
     void notify (Token *t, const uint8_t *data, size_t size)
     {
         uint64_t receipt_mono = mono (), receipt_utc = utc ();
-        if (diagnostics) diagnostics->emit ("notification",receipt_mono,receipt_utc,data,size);
         std::lock_guard<std::mutex> guard (state_mutex);
+        if (diagnostics) diagnostics->emit ("notification",receipt_mono,receipt_utc,data,size);
         if (!running || !t->active || t->generation != generation) { ++fenced; return; }
         try
         {
@@ -129,6 +133,8 @@ class MovesenseNativeBoard : public CheckedBoard
             }
             else
             {
+                if (!measuring || (data[1] != subscriptions[0] && data[1] != subscriptions[1]))
+                { ++fenced; return; }
                 movesense_gsp::Batch batch;
                 if (decoder.feed (std::vector<uint8_t> (data,data+size),receipt_mono,receipt_utc,generation,batch))
                 {
@@ -163,11 +169,12 @@ class MovesenseNativeBoard : public CheckedBoard
         std::vector<uint8_t> packet;
         {
             std::lock_guard<std::mutex> guard (state_mutex);
+            if (!running) throw TransportError ("Stop requested");
             if (reference >= 250) throw std::runtime_error ("GSP reference budget exhausted");
             pending_ref = ++reference; reply_ready = false; reply.clear ();
             packet = {code,reference}; packet.insert (packet.end (),path.begin (),path.end ());
+            if (diagnostics) diagnostics->emit ("command",mono (),utc (),packet.data (),packet.size ());
         }
-        if (diagnostics) diagnostics->emit ("command",mono (),utc (),packet.data (),packet.size ());
         if (simpleble_peripheral_write_request (peripheral,service (),command_uuid (),packet.data (),packet.size ()) != SIMPLEBLE_SUCCESS)
             throw TransportError (transport_error ("GSP write failed"));
         std::unique_lock<std::mutex> guard (state_mutex);
@@ -201,6 +208,7 @@ class MovesenseNativeBoard : public CheckedBoard
     }
     void connect ()
     {
+        { std::lock_guard<std::mutex> guard (state_mutex); state = "discovering"; }
         if (!init_dll_loader ()) throw std::runtime_error ("BrainFlow SimpleBLE library unavailable");
         if (!simpleble_adapter_is_bluetooth_enabled ()) throw TransportError ("Bluetooth is off or unavailable");
         if (size_t (adapter_index) >= simpleble_adapter_get_count ()) throw TransportError ("No selected Bluetooth adapter");
@@ -240,9 +248,12 @@ class MovesenseNativeBoard : public CheckedBoard
             throw TransportError ("Original connection state cannot be captured");
         save ("connection-before",{{"original_connected",connected},{"planned","connect; disconnect on cleanup"}});
         if (connected) throw std::runtime_error ("Selected Movesense already connected; refusing replacement");
+        { std::lock_guard<std::mutex> guard (state_mutex); state = "connecting"; }
+        if (!running) throw TransportError ("Stop requested");
         connection_attempted = true;
         if (simpleble_peripheral_connect (peripheral) != SIMPLEBLE_SUCCESS)
             throw TransportError (transport_error ("Movesense connection failed"));
+        if (!running) throw TransportError ("Stop requested");
         uint8_t *original = nullptr; size_t length = 0;
         if (simpleble_peripheral_read_descriptor (peripheral,service (),notify_uuid (),
                 uuid ("00002902-0000-1000-8000-00805f9b34fb"),&original,&length) != SIMPLEBLE_SUCCESS)
@@ -250,6 +261,7 @@ class MovesenseNativeBoard : public CheckedBoard
         std::vector<uint8_t> before (original,original+length); simpleble_free (original);
         save ("notifications-before",{{"original_hex",movesense_gsp::hex (before)}, {"planned","0100"}});
         if (before != std::vector<uint8_t> ({0,0})) throw std::runtime_error ("Notifications already active; refusing replacement");
+        if (!running) throw TransportError ("Stop requested");
         tokens.emplace_back (new Token (this,generation)); token = tokens.back ().get ();
         if (simpleble_peripheral_notify (peripheral,service (),notify_uuid (),notification,token) != SIMPLEBLE_SUCCESS)
             throw TransportError (transport_error ("Enabling GSP notifications failed"));
@@ -269,11 +281,12 @@ class MovesenseNativeBoard : public CheckedBoard
             if (!identity.empty () && identity != observed) throw std::runtime_error ("Sensor identity/firmware changed");
             identity = observed; pinned_serial = fields[0];
         }
+        { std::lock_guard<std::mutex> guard (state_mutex); state = "verifying"; }
         size_t end = 0; auto info = command (4,"/Meas/ECG/Info"); std::vector<int> offered;
         try { offered = rates (info,0,end); } catch (const std::runtime_error &) { offered = rates (info,2,end); }
         if (std::find (offered.begin (),offered.end (),ecg_rate) == offered.end () || info.size () < end + 2)
             throw std::runtime_error ("Requested ECG rate not advertised");
-        uint32_t ecg_count = info[end] | uint32_t (info[end+1]) << 8;
+        ecg_count = info[end] | uint32_t (info[end+1]) << 8;
         if (!ecg_count || ecg_count > 4096) throw std::runtime_error ("Invalid ECG ArraySize");
         if (acc_rate)
         {
@@ -282,6 +295,13 @@ class MovesenseNativeBoard : public CheckedBoard
                 throw std::runtime_error ("Requested ACC rate not advertised");
         }
         command (4,"/Meas/ECG/Config"); if (acc_rate) command (4,"/Meas/Acc/Config");
+        { std::lock_guard<std::mutex> guard (state_mutex); state = "connected"; }
+    }
+    void start_measurements ()
+    {
+        { std::lock_guard<std::mutex> guard (state_mutex);
+          if (!measurement_requested) return;
+          measuring = true; state = "starting"; }
         std::vector<std::string> paths = {"/Meas/ECG/" + std::to_string (ecg_rate)};
         if (acc_rate) paths.push_back ("/Meas/Acc/" + std::to_string (acc_rate));
         json plan = json::array ();
@@ -292,23 +312,54 @@ class MovesenseNativeBoard : public CheckedBoard
             plan.push_back ({{"path",paths[i]}, {"subscribe_hex",movesense_gsp::hex (start)},
                 {"unsubscribe_hex",movesense_gsp::hex ({2,uint8_t (reference+i+1)})}});
         }
-        save ("sensor-before",{{"identity",observed},{"original_responses",capabilities},
+        save ("sensor-before",{{"identity",identity},{"original_responses",capabilities},
             {"connection_owned_subscriptions",json::array ()},{"planned",plan}});
         {
             std::lock_guard<std::mutex> guard (state_mutex);
+            if (!measurement_requested)
+            { measuring = false; state = "connected"; changed.notify_all (); return; }
             segment_started_ns = mono (); state = "starting";
-            segments.push_back ({{"generation",generation},{"identity",observed},{"capabilities",capabilities},
+            decoder = movesense_gsp::Decoder (); subscriptions.fill (0); last_ns.fill (0); previous_counts.fill (0);
+            segments.push_back ({{"generation",generation},{"identity",identity},{"capabilities",capabilities},
                 {"started_monotonic_ns",segment_started_ns},{"started_utc_ns",utc ()},
                 {"sample_start",counters (admitted)},{"sensor_boot_id",nullptr}});
-            decoder.profile (reference+1,0,ecg_count);
+            subscriptions[0] = reference+1; decoder.profile (subscriptions[0],0,ecg_count);
         }
         command (1,paths[0]);
         if (acc_rate)
         {
             { std::lock_guard<std::mutex> guard (state_mutex);
-              decoder.profile (reference+1,1,acc_rate==13 ? 1 : acc_rate==26 ? 2 : acc_rate==52 ? 4 : 8); }
+              if (!measurement_requested) return;
+              subscriptions[1] = reference+1;
+              decoder.profile (subscriptions[1],1,acc_rate==13 ? 1 : acc_rate==26 ? 2 : acc_rate==52 ? 4 : 8); }
             command (1,paths[1]);
         }
+    }
+    void stop_measurements ()
+    {
+        // Default Firmware UNSUBSCRIBE uses the original subscription reference
+        // and sends NO GSP response. A GATT write response is not a sensor ack.
+        for (size_t i = 0; i < subscriptions.size (); ++i)
+        {
+            uint8_t ref;
+            { std::lock_guard<std::mutex> guard (state_mutex); ref = subscriptions[i]; }
+            if (!ref) continue;
+            uint8_t packet[] = {2,ref};
+            { std::lock_guard<std::mutex> guard (state_mutex);
+              if (diagnostics) diagnostics->emit ("command",mono (),utc (),packet,sizeof packet); }
+            if (simpleble_peripheral_write_request (peripheral,service (),command_uuid (),packet,sizeof packet) != SIMPLEBLE_SUCCESS)
+                throw TransportError (transport_error ("GSP unsubscribe write failed"));
+            { std::lock_guard<std::mutex> guard (state_mutex); subscriptions[i] = 0; }
+        }
+        { std::lock_guard<std::mutex> guard (state_mutex);
+          stop_incomplete_fragments += decoder.incomplete (); }
+        drain ();
+        { std::lock_guard<std::mutex> guard (state_mutex);
+          if (!segments.empty ())
+          { segments.back ()["ended_monotonic_ns"] = mono (); segments.back ()["sample_end"] = counters (admitted);
+            segments.back ()["reason"] = "Stop requested"; }
+          measuring = false; state = "connected"; }
+        changed.notify_all ();
     }
     json disconnect ()
     {
@@ -364,12 +415,23 @@ class MovesenseNativeBoard : public CheckedBoard
                 uint64_t healthy_started = mono ();
                 while (running)
                 {
+                    bool requested, active;
+                    { std::lock_guard<std::mutex> guard (state_mutex); requested = measurement_requested; active = measuring; }
+                    if (requested && !active) start_measurements ();
+                    if (!requested && active) stop_measurements ();
                     drain ();
                     bool connected = false;
                     if (simpleble_peripheral_is_connected (peripheral,&connected) != SIMPLEBLE_SUCCESS || !connected)
                         throw TransportError ("Bluetooth link disconnected");
                     std::unique_lock<std::mutex> guard (state_mutex);
                     if (!callback_error.empty ()) throw std::runtime_error (callback_error);
+                    if (!measuring)
+                    {
+                        if (reference > 230) throw TransportError ("Refreshing idle connection reference budget");
+                        state = "connected";
+                        changed.wait_for (guard,std::chrono::milliseconds (100),[&] { return !running || measurement_requested; });
+                        continue;
+                    }
                     bool all = true;
                     for (int i = 0; i < (acc_rate ? 2 : 1); ++i)
                     {
@@ -390,9 +452,10 @@ class MovesenseNativeBoard : public CheckedBoard
             try { drain (); } catch (const std::exception &failure) { reason += "; drain failed: " + std::string (failure.what ()); fatal = true; }
             {
                 std::lock_guard<std::mutex> guard (state_mutex);
+                measuring = false; subscriptions.fill (0); changed.notify_all ();
                 attempts.back ()["ended_monotonic_ns"] = mono (); attempts.back ()["reason"] = reason;
                 attempts.back ()["cleanup"] = cleanup;
-                if (!segments.empty () && segments.back ()["generation"] == generation)
+                if (!segments.empty () && segments.back ()["generation"] == generation && !segments.back ().contains ("ended_monotonic_ns"))
                 { segments.back ()["ended_monotonic_ns"] = mono (); segments.back ()["sample_end"] = counters (admitted); segments.back ()["reason"] = reason; }
                 if (fatal) { error = reason; state = "failed"; running = false; }
             }
@@ -427,28 +490,80 @@ public:
         catch (const json::exception &) { return 13; }
         return CheckedBoard::prepare_session ();
     }
+    void launch_connection ()
+    {
+        if (worker.joinable ()) worker.join ();
+        { std::lock_guard<std::mutex> guard (state_mutex);
+          error.clear (); state = "connecting"; running = true; }
+        worker = std::thread (&MovesenseNativeBoard::acquire,this);
+    }
     int start_stream (int size, const char *streamer) override
     {
+        if (managed_connection)
+        { std::lock_guard<std::mutex> guard (state_mutex);
+          if (!running || state != "connected" || measuring || measurement_requested) return 7; }
         int result = CheckedBoard::start_stream (size,streamer); if (result) return result;
         { std::lock_guard<std::mutex> guard (state_mutex);
           received.fill (0); admitted.fill (0); source_batches.fill (0); rejected.fill (0); last_ns.fill (0);
           for (auto &digest : digests) digest.init ();
-          queue.clear (); segments = json::array (); attempts = json::array (); identity = json::object ();
-          generation = 0; high_water = fenced = 0; error.clear (); state = "connecting"; running = true; }
-        timing_warnings.fill (0);
-        if (!diagnostics_path.empty ()) diagnostics.reset (new GspDiagnostics (diagnostics_path));
-        worker = std::thread (&MovesenseNativeBoard::acquire,this); return 0;
+          queue.clear (); segments = json::array (); high_water = fenced = 0; stop_incomplete_fragments = 0;
+          timing_warnings.fill (0); measurement_requested = true;
+          if (!managed_connection) { attempts = json::array (); identity = json::object (); generation = 0; }
+          if (!diagnostics_path.empty ()) diagnostics.reset (new GspDiagnostics (diagnostics_path));
+          else diagnostics.reset ();
+        }
+        if (!managed_connection) launch_connection ();
+        changed.notify_all (); return 0;
     }
     int stop_stream () override
     {
-        { std::lock_guard<std::mutex> guard (state_mutex); running = false; }
-        changed.notify_all (); if (worker.joinable ()) worker.join ();
-        if (diagnostics) diagnostics->close ();
+        if (managed_connection)
+        {
+            std::unique_lock<std::mutex> guard (state_mutex); measurement_requested = false;
+            changed.notify_all ();
+            // Wait for unsubscribe and draining before callers close file streamers.
+            if (!changed.wait_for (guard,std::chrono::seconds (15),[&] { return !measuring || !running; }))
+            { error = "Measurement stop timed out; disconnecting"; running = false; }
+            bool disconnected = !running; guard.unlock ();
+            if (disconnected) { changed.notify_all (); if (worker.joinable ()) worker.join (); }
+        }
+        else
+        {
+            { std::lock_guard<std::mutex> guard (state_mutex); running = false; measurement_requested = false; }
+            changed.notify_all (); if (worker.joinable ()) worker.join ();
+        }
+        { std::lock_guard<std::mutex> guard (state_mutex); if (diagnostics) diagnostics->close (); }
         return CheckedBoard::stop_stream ();
     }
-    int release_session () override { stop_stream (); return CheckedBoard::release_session (); }
+    int release_session () override
+    {
+        { std::lock_guard<std::mutex> guard (state_mutex); running = false; measurement_requested = false; }
+        changed.notify_all (); if (worker.joinable ()) worker.join ();
+        if (diagnostics) diagnostics->close ();
+        return CheckedBoard::release_session ();
+    }
     int config_board (std::string config, std::string &response) override
     {
+        if (config == "connect")
+        {
+            if (!prepared) return 7;
+            if (running || streaming) return 8;
+            managed_connection = true; launch_connection (); response = "connecting"; return 0;
+        }
+        if (config.find ("recording_context:") == 0)
+        {
+            std::lock_guard<std::mutex> guard (state_mutex);
+            if (!managed_connection || !running || streaming || measuring || measurement_requested || state != "connected") return 8;
+            try
+            {
+                auto context = json::parse (config.substr (18));
+                evidence_folder = context.at ("evidence_folder").get<std::string> ();
+                diagnostics_path = context.value ("diagnostics_path",std::string ());
+                if (evidence_folder.empty ()) return 13;
+                response = "configured"; return 0;
+            }
+            catch (const json::exception &) { return 13; }
+        }
         if (config.find ("segment:") == 0 || config.find ("attempt:") == 0)
         {
             try
@@ -486,6 +601,8 @@ public:
         CheckedBoard::config_board (config,response); json status = json::parse (response);
         std::lock_guard<std::mutex> guard (state_mutex);
         status["transport"] = "native_gsp"; status["state"] = state;
+        status["managed_connection"] = managed_connection;
+        status["stop_incomplete_fragments"] = stop_incomplete_fragments;
         status["diagnostics"] = diagnostics ? diagnostics->status () : json {{"requested",false}};
         status["error"] = error.empty () ? json (nullptr) : json (error);
         status["identity"] = identity; status["generation"] = generation;

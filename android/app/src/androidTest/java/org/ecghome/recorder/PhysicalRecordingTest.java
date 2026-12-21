@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor;
 import android.widget.*;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.runner.lifecycle.*;
 import brainflow.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -59,6 +60,7 @@ public class PhysicalRecordingTest {
         shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard");
         adapter=context.getSystemService(BluetoothManager.class).getAdapter();assertNotNull(adapter);
         if(RecordingService.session!=null&&!RecordingService.session.finished)throw new AssertionError("Recording already active");
+        if(RecordingService.connection!=null&&!RecordingService.connection.finished)throw new AssertionError("Connection already active");
         activity=(MainActivity)instrumentation.startActivitySync(new Intent(context,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         ui(()->{
             ((EditText)activity.findViewById(R.id.sensor)).setText(sensor);
@@ -72,11 +74,60 @@ public class PhysicalRecordingTest {
         shell("input keyevent KEYCODE_WAKEUP");
         RecordingSession session=RecordingService.session;
         if(session!=null&&!session.finished){session.requestStop();waitFor(()->session.finished,40_000);}
+        disconnect();
         if(activity!=null)ui(()->activity.finish());
     }
-    private RecordingSession start()throws Exception {
+    private MainActivity resumed() {
+        AtomicReference<MainActivity> found=new AtomicReference<>();
+        ui(()->{for(Activity current:ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED))
+            if(current instanceof MainActivity)found.set((MainActivity)current);});
+        return found.get();
+    }
+    private void rotate()throws Exception {
+        MainActivity previous=activity;ui(()->activity.recreate());
+        waitFor(()->resumed()!=null&&resumed()!=previous,5_000);activity=resumed();
+    }
+    private boolean buttonEnabled(int id) {
+        AtomicReference<Boolean> enabled=new AtomicReference<>();ui(()->enabled.set(activity.findViewById(id).isEnabled()));return enabled.get();
+    }
+    private java.util.Set<String> publicFiles()throws Exception {
+        android.net.Uri tree=RecordingFiles.location(context);assertNotNull(tree);
+        android.net.Uri children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,
+            android.provider.DocumentsContract.getTreeDocumentId(tree));
+        java.util.Set<String> files=new java.util.TreeSet<>();
+        try(android.database.Cursor cursor=context.getContentResolver().query(children,
+            new String[]{android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID},null,null,null)) {
+            assertNotNull(cursor);while(cursor.moveToNext())files.add(cursor.getString(0));
+        }
+        return files;
+    }
+    private DeviceConnection connect()throws Exception {
+        DeviceConnection existing=RecordingService.connection;
+        if(existing!=null&&!existing.finished) {
+            waitFor(()->existing.deviceConnected||existing.finished,65_000);
+            assertFalse(existing.error,existing.finished);return existing;
+        }
         shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard");
-        waitFor(()->{AtomicReference<Boolean> enabled=new AtomicReference<>();ui(()->enabled.set(activity.findViewById(R.id.start).isEnabled()));return enabled.get();},5000);
+        waitFor(()->buttonEnabled(R.id.connect),5_000);
+        ui(()->activity.findViewById(R.id.connect).performClick());
+        waitFor(()->RecordingService.connection!=null&&RecordingService.connection!=existing,5_000);
+        DeviceConnection connection=RecordingService.connection;
+        waitFor(()->connection.deviceConnected||connection.finished,65_000);
+        assertFalse("Connect failed: "+connection.error+"; "+connection.lastConnectionFailure,connection.finished);
+        waitFor(()->buttonEnabled(R.id.start),5_000);
+        return connection;
+    }
+    private void disconnect()throws Exception {
+        DeviceConnection connection=RecordingService.connection;
+        if(connection!=null&&!connection.finished) {
+            ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("disconnect")));
+            waitFor(()->connection.finished,35_000);
+        }
+    }
+    private RecordingSession start()throws Exception {
+        connect();
+        shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard");
+        waitFor(()->buttonEnabled(R.id.start),5_000);
         RecordingSession previous=RecordingService.session;
         // A real tap resets Android's user-activity timer; performClick() does not.
         AtomicReference<int[]> tap=new AtomicReference<>();
@@ -88,9 +139,9 @@ public class PhysicalRecordingTest {
         waitFor(()->session.state.equals("recording")||session.finished,65_000);
         assertFalse("Start failed: "+session.error+"; "+session.lastConnectionFailure,session.finished);
         waitFor(()->{AtomicReference<Boolean> ready=new AtomicReference<>();ui(()->ready.set(
-            "Stop".contentEquals(((Button)activity.findViewById(R.id.start)).getText())&&activity.findViewById(R.id.start).isEnabled()));return ready.get();},5000);
+            "Stop recording".contentEquals(((Button)activity.findViewById(R.id.start)).getText())&&activity.findViewById(R.id.start).isEnabled()));return ready.get();},5000);
         ui(()->{
-            assertEquals("Stop",((Button)activity.findViewById(R.id.start)).getText().toString());
+            assertEquals("Stop recording",((Button)activity.findViewById(R.id.start)).getText().toString());
             assertTrue(activity.findViewById(R.id.start).isEnabled());
             assertEquals("Device found",activity.findViewById(R.id.device_lamp).getContentDescription());
             assertTrue(((TextView)activity.findViewById(R.id.details)).getText().toString().contains(session.folder.getName()));
@@ -128,7 +179,7 @@ public class PhysicalRecordingTest {
             }catch(Exception failure){throw new AssertionError(failure);}},5_000);
         }finally{board.release_session();}
         RecordingSession previous=RecordingService.session;
-        ui(()->activity.findViewById(R.id.start).performClick());
+        ui(()->activity.findViewById(R.id.connect).performClick());
         AtomicReference<String> message=new AtomicReference<>();
         Thread.sleep(1200);ui(()->message.set(((TextView)activity.findViewById(R.id.status)).getText().toString()));
         assertTrue(message.get(),message.get().contains("Bluetooth is off"));assertSame(previous,RecordingService.session);
@@ -171,13 +222,15 @@ public class PhysicalRecordingTest {
         RecordingSession first=start();Thread.sleep(10_000);stop(first);
         assertFalse(first.files.dataUris.containsKey("acc"));assertTrue(readPublicReport().getJSONArray("diagnostics_log").length()>0);
         assertFalse("Finalized private journal remains",first.folder.exists());
+        disconnect();
         ui(()->{
             ((EditText)activity.findViewById(R.id.acc_rate)).setText("104");
             ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(false);
         });
         RecordingSession second=start();Thread.sleep(10_000);stop(second);
         assertNotEquals(first.folder,second.folder);assertFalse(readPublicReport().has("diagnostics_log"));assertEquals(2,second.files.dataUris.size());
-    }    @Test public void dIdleDiscoveryThenShortRecording()throws Exception {
+    }
+    @Test public void dIdleDiscoveryThenShortRecording()throws Exception {
         bluetooth(true);
         waitFor(()->{AtomicReference<Boolean> found=new AtomicReference<>();ui(()->found.set("Device found".equals(activity.findViewById(R.id.device_lamp).getContentDescription())));return found.get();},30_000);
         ui(()->{Button toggle=activity.findViewById(R.id.toggle_terminal);if(toggle.getText().toString().equals("Show terminal"))toggle.performClick();
@@ -192,6 +245,67 @@ public class PhysicalRecordingTest {
             if(console.getChildAt(0).getHeight()>console.getHeight())assertTrue(console.getScrollY()>0);
         });
         stop(session);
+    }
+
+    @Test public void eConnectedIdleCreatesNoRecordingAndKeepsConnectionAcrossTwoCaptures()throws Exception {
+        bluetooth(true);java.util.Set<String> beforeFiles=publicFiles();RecordingSession before=RecordingService.session;
+        DeviceConnection connection=connect();
+        assertNotNull(connection.status);long generation=connection.status.getLong("generation");
+        Thread.sleep(3_000);
+        assertSame(before,RecordingService.session);assertEquals(beforeFiles,publicFiles());
+        assertTrue(connection.deviceConnected);assertEquals("connected",connection.state);
+        ui(()->{
+            assertEquals("Disconnect",((Button)activity.findViewById(R.id.connect)).getText().toString());
+            assertTrue(activity.findViewById(R.id.start).isEnabled());
+        });
+        RecordingSession first=start();healthy(first,5_000);stop(first);
+        waitFor(()->connection.deviceConnected&&"connected".equals(connection.state),5_000);
+        assertEquals(generation,connection.status.getLong("generation"));
+        ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("stop")));
+        Thread.sleep(500);assertTrue("Repeated Stop disconnected retained connection",connection.deviceConnected);
+        assertFalse(connection.finished);
+        RecordingSession second=start();healthy(second,5_000);stop(second);
+        assertSame(connection,RecordingService.connection);
+        waitFor(()->connection.deviceConnected&&"connected".equals(connection.state),5_000);
+        assertEquals(generation,connection.status.getLong("generation"));
+        assertNotEquals(first.files.name,second.files.name);
+    }
+    @Test public void fCancelRecordingBeforeFirstOutputThenRecordNormally()throws Exception {
+        bluetooth(true);DeviceConnection connection=connect();RecordingSession previous=RecordingService.session;
+        // Both clicks occur before the main thread delivers the queued service commands.
+        ui(()->{activity.findViewById(R.id.start).performClick();
+            assertTrue(activity.findViewById(R.id.start).isEnabled());
+            assertEquals("Cancel",((Button)activity.findViewById(R.id.start)).getText().toString());
+            activity.findViewById(R.id.start).performClick();});
+        waitFor(()->RecordingService.session!=null&&RecordingService.session!=previous,5_000);
+        RecordingSession cancelled=RecordingService.session;
+        waitFor(()->cancelled.finished,35_000);
+        assertFalse(cancelled.error,cancelled.hasRecorded);assertFalse(cancelled.writerOpen);
+        assertEquals(cancelled.error,"cancelled",cancelled.state);Thread.sleep(1_000);
+        assertFalse("Cancelled session became recording",cancelled.hasRecorded);
+        waitFor(()->connection.deviceConnected&&buttonEnabled(R.id.start),5_000);
+        RecordingSession next=start();healthy(next,5_000);stop(next);
+        assertSame(connection,RecordingService.connection);
+    }
+    @Test public void gCancelConnectingDoesNotAcquireLateAndCanConnectAgain()throws Exception {
+        bluetooth(true);DeviceConnection before=RecordingService.connection;java.util.Set<String> beforeFiles=publicFiles();
+        ui(()->{activity.findViewById(R.id.connect).performClick();
+            assertEquals("Cancel connection",((Button)activity.findViewById(R.id.connect)).getText().toString());
+            assertTrue(activity.findViewById(R.id.connect).isEnabled());activity.findViewById(R.id.connect).performClick();});
+        waitFor(()->RecordingService.connection!=null&&RecordingService.connection!=before,5_000);
+        DeviceConnection cancelled=RecordingService.connection;waitFor(()->cancelled.finished,35_000);
+        Thread.sleep(1_000);assertFalse(cancelled.deviceConnected);assertEquals(beforeFiles,publicFiles());
+        DeviceConnection next=connect();assertNotSame(cancelled,next);assertTrue(next.deviceConnected);
+    }
+
+    @Test public void hActivityRecreationKeepsConnectedAndRecordingOwners()throws Exception {
+        bluetooth(true);DeviceConnection connection=connect();rotate();
+        waitFor(()->buttonEnabled(R.id.start),5_000);assertSame(connection,RecordingService.connection);
+        RecordingSession session=start();healthy(session,3_000);rotate();
+        assertSame(connection,RecordingService.connection);assertSame(session,RecordingService.session);
+        waitFor(()->buttonEnabled(R.id.start),5_000);
+        ui(()->assertEquals("Stop recording",((Button)activity.findViewById(R.id.start)).getText().toString()));
+        healthy(session,3_000);stop(session);
     }
 
 }

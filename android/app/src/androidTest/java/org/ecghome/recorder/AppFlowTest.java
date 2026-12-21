@@ -31,6 +31,7 @@ public class AppFlowTest {
     }
     @Before public void open()throws Exception {
         if(RecordingService.session!=null && !RecordingService.session.finished)throw new AssertionError("Previous recording still active");
+        if(RecordingService.connection!=null && !RecordingService.connection.finished)throw new AssertionError("Previous connection still active");
         Intent launch=new Intent(instrumentation.getTargetContext(),MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         activity=(MainActivity)instrumentation.startActivitySync(launch);
         ui(()->((EditText)activity.findViewById(R.id.sensor)).setText("00:11:22:33:44:55"));
@@ -38,23 +39,29 @@ public class AppFlowTest {
     @After public void close()throws Exception {
         RecordingSession session=RecordingService.session;
         if(session!=null && !session.finished){session.requestStop();waitFor(()->session.finished,35_000);}
+        DeviceConnection connection=RecordingService.connection;
+        if(connection!=null && !connection.finished){connection.requestDisconnect();waitFor(()->connection.finished,35_000);}
         ui(()->{if(activity!=null)activity.finish();});
     }
-    private RecordingSession start(boolean twice)throws Exception {
-        RecordingSession before=RecordingService.session;
-        ui(()->{activity.findViewById(R.id.start).performClick();if(twice)activity.findViewById(R.id.start).performClick();});
-        waitFor(()->RecordingService.session!=null && RecordingService.session!=before,5_000);
-        RecordingSession session=RecordingService.session;
-        waitFor(()->session.finished || (session.folder!=null && !session.state.equals("starting")),5_000);
-        assertFalse("Start failed: "+session.error,session.finished);
-        assertNull(session.error);
-        Thread.sleep(600);ui(()->{assertFalse(activity.findViewById(R.id.start).isEnabled());assertEquals("Starting recording",((Button)activity.findViewById(R.id.start)).getText().toString());});
-        return session;
+    private DeviceConnection connect()throws Exception {
+        DeviceConnection before=RecordingService.connection;
+        ui(()->activity.findViewById(R.id.connect).performClick());
+        waitFor(()->RecordingService.connection!=null && RecordingService.connection!=before,5_000);
+        DeviceConnection connection=RecordingService.connection;
+        waitFor(()->connection.finished || connection.status!=null,5_000);
+        assertFalse("Connect failed: "+connection.error,connection.finished);
+        assertNull(connection.error);
+        Thread.sleep(700);
+        ui(()->{
+            assertFalse(activity.findViewById(R.id.start).isEnabled());
+            assertEquals("Cancel connection",((Button)activity.findViewById(R.id.connect)).getText().toString());
+            assertTrue(activity.findViewById(R.id.connect).isEnabled());
+        });
+        return connection;
     }
-    private void assertServiceClosed(RecordingSession session)throws Exception {
-        waitFor(()->session.finished,5_000);
-        assertFalse("Writer still open: "+session.error,session.writerOpen);
-        assertFalse(String.valueOf(session.error),String.valueOf(session.error).contains("LinkageError"));
+    private void assertServiceClosed(DeviceConnection connection)throws Exception {
+        waitFor(()->connection.finished,35_000);
+        assertFalse(String.valueOf(connection.error),String.valueOf(connection.error).contains("LinkageError"));
         waitFor(()->{
             ActivityManager manager=(ActivityManager)instrumentation.getTargetContext().getSystemService(Context.ACTIVITY_SERVICE);
             for(ActivityManager.RunningServiceInfo service:manager.getRunningServices(50))
@@ -62,79 +69,98 @@ public class AppFlowTest {
             return true;
         },5_000);
     }
+    private java.util.Set<String> publicFiles()throws Exception {
+        Context context=instrumentation.getTargetContext();android.net.Uri tree=RecordingFiles.location(context);
+        java.util.Set<String> files=new java.util.TreeSet<>();
+        if(tree==null)return files;
+        android.net.Uri children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree,
+            android.provider.DocumentsContract.getTreeDocumentId(tree));
+        try(android.database.Cursor cursor=context.getContentResolver().query(children,
+            new String[]{android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID},null,null,null)) {
+            assertNotNull(cursor);while(cursor.moveToNext())files.add(cursor.getString(0));
+        }
+        return files;
+    }
     @Test public void invalidFieldsDoNotStartRecording()throws Exception {
         RecordingSession before=RecordingService.session;
         for(String value:new String[]{"","0","65536"}) {
             ui(()->{
                 ((EditText)activity.findViewById(R.id.ecg_rate)).setText(value);
-                activity.findViewById(R.id.start).performClick();
+                activity.findViewById(R.id.connect).performClick();
                 String message=((TextView)activity.findViewById(R.id.status)).getText().toString();
                 assertTrue(message,message.contains("rates"));
             });
             assertSame(before,RecordingService.session);
         }
     }
-    @Test public void doubleStartRotationAndStopUseOneSession()throws Exception {
-        RecordingSession session=start(true);
+    @Test public void connectRotationAndCancelUseOneOwnerWithoutRecording()throws Exception {
+        java.util.Set<String> beforeFiles=publicFiles();RecordingSession before=RecordingService.session;
+        DeviceConnection connection=connect();
+        // A duplicate explicit service request must not replace the connection owner.
+        ui(()->activity.startForegroundService(new Intent(activity,RecordingService.class).setAction("connect")
+            .putExtra("sensor","00:11:22:33:44:55").putExtra("ecg",512).putExtra("acc",104)));
         ui(()->activity.recreate());
-        waitFor(()->resumed()!=null && resumed()!=activity,5_000);
-        activity=resumed();
+        waitFor(()->resumed()!=null && resumed()!=activity,5_000);activity=resumed();
         ui(()->assertEquals("00:11:22:33:44:55",((EditText)activity.findViewById(R.id.sensor)).getText().toString()));
-        assertSame(session,RecordingService.session);
-        ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("stop")));
-        assertServiceClosed(session);
+        assertSame(connection,RecordingService.connection);assertSame(before,RecordingService.session);
+        Thread.sleep(700);
+        ui(()->activity.findViewById(R.id.connect).performClick());
+        assertServiceClosed(connection);Thread.sleep(700);
+        assertSame(before,RecordingService.session);assertEquals(beforeFiles,publicFiles());
+        ui(()->{
+            assertEquals("Connect",((Button)activity.findViewById(R.id.connect)).getText().toString());
+            assertFalse(activity.findViewById(R.id.start).isEnabled());
+        });
     }
-    @Test public void backgroundRecordingCanStopFromNotification()throws Exception {
-        RecordingSession session=start(false);
-        ui(()->activity.moveTaskToBack(true));
-        assertFalse(session.finished);
+    @Test public void backgroundConnectionCanCancelFromNotification()throws Exception {
+        DeviceConnection connection=connect();
+        ui(()->activity.moveTaskToBack(true));assertFalse(connection.finished);
         NotificationManager manager=instrumentation.getTargetContext().getSystemService(NotificationManager.class);
         boolean stopped=false;
         for(android.service.notification.StatusBarNotification entry:manager.getActiveNotifications()) {
             Notification.Action[] actions=entry.getNotification().actions;
             if(actions!=null && actions.length>0){actions[0].actionIntent.send();stopped=true;break;}
         }
-        assertTrue("Missing notification Stop action",stopped);
-        assertServiceClosed(session);
+        assertTrue("Missing notification cancellation action",stopped);assertServiceClosed(connection);
     }
-    @Test public void missingSensorRetriesUntilUserStops()throws Exception {
-        RecordingSession session=start(false);
-        waitFor(()->{
-            java.io.File attempts=new java.io.File(session.folder,"attempts.json");
-            try{return new org.json.JSONArray(new String(java.nio.file.Files.readAllBytes(attempts.toPath()),java.nio.charset.StandardCharsets.UTF_8)).length()>=2;}
-            catch(java.io.IOException|org.json.JSONException notReady){return session.finished;}
-        },30_000);
-        assertFalse("Stopped retrying: "+session.error,session.finished);
-        assertNull(session.error);
-        org.json.JSONArray attempts=new org.json.JSONArray(new String(java.nio.file.Files.readAllBytes(
-            new java.io.File(session.folder,"attempts.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));
-        assertEquals("Selected Movesense not found",attempts.getJSONObject(0).getString("reason"));
-        assertEquals("Selected Movesense not found",session.lastConnectionFailure);
+    @Test public void missingSensorRetriesWithoutCreatingRecordingFiles()throws Exception {
+        java.util.Set<String> beforeFiles=publicFiles();RecordingSession previous=RecordingService.session;
+        DeviceConnection connection=connect();
+        waitFor(()->connection.finished || (connection.status!=null && connection.status.optInt("attempt_count")>=2),35_000);
+        assertFalse("Stopped retrying: "+connection.error,connection.finished);assertNull(connection.error);
+        waitFor(()->"Selected Movesense not found".equals(connection.lastConnectionFailure),5_000);
         waitFor(()->{
             AtomicReference<String> text=new AtomicReference<>();
             ui(()->text.set(((TextView)activity.findViewById(R.id.details)).getText().toString()));
             return text.get().contains("Selected Movesense not found");
         },3_000);
-        ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("stop")));
-        assertServiceClosed(session);
-        assertFalse(session.error,session.error.contains("counters disagree"));
-        assertTrue(session.error,session.error.contains("Last connection failure: Selected Movesense not found"));
-        org.json.JSONObject completion=session.report.getJSONObject("completion");
-        org.json.JSONObject assessment=session.report.getJSONObject("assessment");
-        assertFalse(completion.getBoolean("ever_recorded"));
-        assertTrue(completion.getBoolean("writer_closed"));
-        assertEquals(0,completion.getJSONObject("received").getLong("ecg"));
-        assertEquals("NO_DATA",assessment.getString("driver_to_file"));
-        Thread.sleep(1200);
-        ui(()->{
-            String text=((TextView)activity.findViewById(R.id.details)).getText().toString();
-            assertTrue(text,text.contains(session.folder.getName()));
-            assertTrue(text,text.contains("Selected Movesense not found"));
-            assertNotNull(activity.findViewById(R.id.status_scroll));
-        });
+        assertSame(previous,RecordingService.session);assertEquals(beforeFiles,publicFiles());
+        ui(()->activity.findViewById(R.id.connect).performClick());assertServiceClosed(connection);
+        Thread.sleep(1_000);assertSame(previous,RecordingService.session);assertEquals(beforeFiles,publicFiles());
+    }
+    @Test public void recordingIsDisabledUntilVerifiedConnection()throws Exception {
+        Thread.sleep(700);RecordingSession previous=RecordingService.session;
+        ui(()->assertFalse(activity.findViewById(R.id.start).isEnabled()));
+        DeviceConnection connection=connect();
+        ui(()->assertFalse(activity.findViewById(R.id.start).isEnabled()));
+        assertFalse(connection.deviceConnected);assertSame(previous,RecordingService.session);
+        long handled=RecordingService.recordingRequestsHandled;
+        ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("record")));
+        waitFor(()->RecordingService.recordingRequestsHandled!=handled,5_000);
+        assertSame("Rejected recording request created an owner",previous,RecordingService.session);
+        assertFalse(connection.deviceConnected);
+    }
+    @Test public void immediateConnectCancelDoesNotAcquireLate()throws Exception {
+        DeviceConnection previous=RecordingService.connection;RecordingSession previousRecording=RecordingService.session;
+        java.util.Set<String> beforeFiles=publicFiles();
+        ui(()->{activity.findViewById(R.id.connect).performClick();activity.findViewById(R.id.connect).performClick();});
+        waitFor(()->RecordingService.connection!=null&&RecordingService.connection!=previous,5_000);
+        DeviceConnection connection=RecordingService.connection;assertServiceClosed(connection);
+        Thread.sleep(1_000);assertFalse(connection.deviceConnected);assertSame(previousRecording,RecordingService.session);
+        assertEquals(beforeFiles,publicFiles());
     }
     @Test public void validationErrorSurvivesRefreshAndRotation()throws Exception {
-        ui(()->{((EditText)activity.findViewById(R.id.ecg_rate)).setText("0");activity.findViewById(R.id.start).performClick();});
+        ui(()->{((EditText)activity.findViewById(R.id.ecg_rate)).setText("0");activity.findViewById(R.id.connect).performClick();});
         Thread.sleep(1200);
         ui(()->assertTrue(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("rates")));
         ui(()->activity.recreate());waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
@@ -185,7 +211,7 @@ public class AppFlowTest {
             values.edit().remove(RecordingFiles.LOCATION).commit();ui(()->activity.recreate());
             waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
             ui(()->{assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.settings_panel).getVisibility());
-                activity.findViewById(R.id.start).performClick();
+                assertFalse(activity.findViewById(R.id.start).isEnabled());
                 assertTrue(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("Choose a recording folder"));});
             assertSame(before,RecordingService.session);
         }finally{values.edit().putString(RecordingFiles.LOCATION,location).commit();}

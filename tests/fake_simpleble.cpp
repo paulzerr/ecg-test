@@ -15,7 +15,7 @@ struct Device
     std::atomic<bool> connected {false}, active {false}, ecg {false}, acc {false};
     Callback callback = nullptr;
     void *context = nullptr;
-    uint8_t ecg_ref = 0, acc_ref = 0;
+    std::atomic<uint8_t> ecg_ref {0}, acc_ref {0};
     std::thread thread;
 };
 std::string mode () { const char *s = std::getenv ("GSP_TEST_MODE"); return s ? s : "good"; }
@@ -30,19 +30,19 @@ void produce (Device *d)
     {
         if (d->ecg)
         {
-            std::vector<uint8_t> out = {2,d->ecg_ref}; bytes (out,1000 + (n*125)/4,4);
+            std::vector<uint8_t> out = {2,d->ecg_ref.load ()}; bytes (out,1000 + (n*125)/4,4);
             for (int i = 0; i < 16; ++i) bytes (out,uint32_t (int (n*16+i)-1024),4);
             if (mode () == "malformed" && n == 4) out.push_back (0);
             if (mode () == "fragmented")
             {
                 send (d,{out.begin (),out.begin ()+21});
-                std::vector<uint8_t> part = {3,d->ecg_ref}; part.insert (part.end (),out.begin ()+21,out.end ()); send (d,part);
+                std::vector<uint8_t> part = {3,d->ecg_ref.load ()}; part.insert (part.end (),out.begin ()+21,out.end ()); send (d,part);
             }
             else send (d,out);
         }
-        if (d->acc && mode () != "silentacc")
+        if (d->acc && mode () != "silentacc" && mode () != "managedfirststream")
         {
-            std::vector<uint8_t> out = {2,d->acc_ref}; bytes (out,1000+n*80,4);
+            std::vector<uint8_t> out = {2,d->acc_ref.load ()}; bytes (out,1000+n*80,4);
             for (int i = 0; i < 24; ++i) bytes (out,(i%3 == 0 ? 0x80000000u : i%3 == 1 ? 0x7fc01234u : 0x3f123456u),4);
             send (d,out);
         }
@@ -76,6 +76,7 @@ void simpleble_free (void *p) { std::free (p); }
 simpleble_err_t simpleble_peripheral_connect (simpleble_peripheral_t p)
 {
     if (mode () == "connect_fail") return SIMPLEBLE_FAILURE;
+    if (mode () == "cancel_connect") std::this_thread::sleep_for (std::chrono::milliseconds (100));
     static_cast<Device *> (p)->connected = true; return SIMPLEBLE_SUCCESS;
 }
 simpleble_err_t simpleble_peripheral_is_connected (simpleble_peripheral_t p,bool *value)
@@ -118,6 +119,16 @@ simpleble_err_t simpleble_peripheral_write_request (simpleble_peripheral_t p,sim
     }
     if (mode () == "write_fail") return SIMPLEBLE_FAILURE;
     uint8_t code = raw[0], ref = raw[1]; std::string path (raw+2,raw+size);
+    if (mode () == "cancel_capability" && code == 4 && path == "/Meas/ECG/Info")
+        std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    if (code == 2)
+    {
+        if (ref == d->ecg_ref) d->ecg = false;
+        if (ref == d->acc_ref) d->acc = false;
+        return SIMPLEBLE_SUCCESS; // Default Firmware sends no UNSUBSCRIBE ack.
+    }
+    if (code == 1 && mode () == "managedcancel")
+        std::this_thread::sleep_for (std::chrono::milliseconds (60));
     std::vector<uint8_t> response = {1,ref};
     if (!code)
     {

@@ -3,6 +3,7 @@
     <item type="id" name="ecg_rate" />
     <item type="id" name="acc_rate" />
     <item type="id" name="diagnostics" />
+    <item type="id" name="connect" />
     <item type="id" name="start" />
     <item type="id" name="status" />
     <item type="id" name="settings" />

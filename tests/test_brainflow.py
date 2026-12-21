@@ -128,6 +128,29 @@ class BrainFlowTests(unittest.IsolatedAsyncioTestCase):
         ecg.write_text(ecg.read_text().split("\n", 1)[1])
         self.assertEqual(check_brainflow_session(report)["driver_to_file"], "FAIL")
 
+    async def test_cancelled_before_acquisition_has_no_data_not_corruption(self):
+        import hashlib
+        flat=Path(self.folder.name)/'cancelled';flat.mkdir()
+        name='movesense_hr2_cancelled_007'
+        accepted={key:{'samples':0,'batches':0,'sha256':hashlib.sha256().hexdigest()} for key in ('ecg','acc')}
+        for key in accepted:(flat/f'{name}_{key}.tsv').write_text('')
+        completion={'state':'cancelled','error':None,'acquisition_started':False,'accepted':accepted,
+                    'received':{'ecg':0,'acc':0},'forwarded':{'ecg':0,'acc':0},'rejected':{'ecg':0,'acc':0}}
+        report=flat/f'{name}_session.json'
+        report.write_text(json.dumps({'format':'ecg-home-session-1','name':name,
+            'metadata':{'streams':{'ecg':{'rate':512},'acc':{'rate':104}}},'completion':completion}))
+        self.assertEqual(check_brainflow_session(report)['driver_to_file'],'NO_DATA')
+        self.assertEqual(len(list(flat.iterdir())),3)
+        completion['acquisition_started']=True
+        report.write_text(json.dumps({'format':'ecg-home-session-1','name':name,
+            'metadata':{'streams':{'ecg':{'rate':512},'acc':{'rate':104}}},'completion':completion}))
+        self.assertEqual(check_brainflow_session(report)['driver_to_file'],'FAIL')
+        # Cancellation cannot excuse a missing file or an inconsistent claimed count.
+        completion['acquisition_started']=False;completion['accepted']['ecg']['samples']=1
+        report.write_text(json.dumps({'format':'ecg-home-session-1','name':name,
+            'metadata':{'streams':{'ecg':{'rate':512},'acc':{'rate':104}}},'completion':completion}))
+        self.assertEqual(check_brainflow_session(report)['driver_to_file'],'FAIL')
+
     async def test_public_check_refuses_an_active_writer(self):
         session = await self.start_session()
         await session.wait_ready(4)

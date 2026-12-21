@@ -150,7 +150,7 @@ def main() -> None:
                 command("shell", "pm", "revoke", PACKAGE, "android.permission." + permission)
             command("shell", "am", "start", "-W", "-f", "0x10008000", "-n", PACKAGE + "/org.ecghome.recorder.MainActivity")
             ui = hierarchy(case / "permission-before.xml")
-            tap(next(n for n in ui.iter("node") if n.get("resource-id") == PACKAGE + ":id/start"))
+            tap(next(n for n in ui.iter("node") if n.get("resource-id") == PACKAGE + ":id/connect"))
             ui = hierarchy(case / "permission-dialog.xml")
             deny = next((n for n in ui.iter("node") if n.get("resource-id", "").rsplit("/", 1)[-1]
                          in ("permission_deny_button", "permission_deny_and_dont_ask_again_button")), None)
@@ -170,11 +170,12 @@ def main() -> None:
                           TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
             (case / "instrumentation.txt").write_bytes(log)
             text = log.decode(errors="replace")
-            if "OK (15 tests)" not in text or "FAILURES!!!" in text:
+            summary=re.search(r"OK \((\d+) tests?\)",text)
+            if summary is None or int(summary[1])<17 or "FAILURES!!!" in text:
                 raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
-            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 15,
+            report["results"][abi] = {"permission_denial": "PASS", "device_tests": int(summary[1]),
                 "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}
-            print(f"{abi}: permission-denial flow and all 15 installed-app tests passed", flush=True)
+            print(f"{abi}: permission-denial flow and all {summary[1]} installed-app tests passed", flush=True)
         if sha(apk) != report["apk_sha256"]:
             raise RuntimeError("Candidate changed during qualification")
         report["passed"] = True

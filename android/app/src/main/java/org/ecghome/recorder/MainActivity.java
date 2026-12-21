@@ -22,7 +22,7 @@ public final class MainActivity extends Activity {
     private EditText sensor,ecg,acc;
     private CheckBox diagnostics;
     private TextView status,details,device,lamp;
-    private Button start,settings,permissions,location,toggleTerminal;
+    private Button connect,start,settings,permissions,location,toggleTerminal;
     private int terminalCursor;
     private boolean terminalVisible;
     private LinearLayout settingsPanel;
@@ -32,7 +32,10 @@ public final class MainActivity extends Activity {
     private long lastSeen,scanRetryAt;
     private String scanTarget="";
     private boolean startPending;
+    private long recordingRequest;
     private RecordingSession launchingAfter;
+    private DeviceConnection connectingAfter;
+    private boolean connectPending;
     private int lampColor=-1;
     private final Handler main=new Handler(Looper.getMainLooper());
     private final ScanCallback discovery=new ScanCallback(){
@@ -41,28 +44,33 @@ public final class MainActivity extends Activity {
     };
     private final Runnable refresh=new Runnable(){public void run(){
         RecordingSession s=RecordingService.session;boolean active=s!=null&&!s.finished;
-        if(startPending&&s!=launchingAfter)startPending=false;
-        boolean canStop=active&&s.hasRecorded&&!s.stopping.get();
-        setText(start,active?(canStop?"Stop":s.stopping.get()?"Stopping":"Starting recording"):startPending?"Starting recording":"Start recording");
-        start.setEnabled(canStop||(!active&&!startPending&&(s==null||!s.writerOpen)));
-        settings.setEnabled(!active&&!startPending);
+        DeviceConnection c=RecordingService.connection;boolean linking=c!=null&&!c.finished;
+        if(startPending&&(s!=launchingAfter||RecordingService.recordingRequestsHandled!=recordingRequest))startPending=false;
+        if(connectPending&&c!=connectingAfter)connectPending=false;
+        if(startPending&&!linking)startPending=false;
+        boolean ready=linking&&c.deviceConnected&&!c.stopping.get()&&!active;
+        setText(start,active?(s.stopping.get()?"Stopping":s.hasRecorded?"Stop recording":"Cancel"):startPending?"Cancel":"Start recording");
+        start.setEnabled((active&&!s.stopping.get())||startPending||(ready&&(s==null||!s.writerOpen)));
+        setText(connect,linking?(c.stopping.get()?"Disconnecting":active||startPending?(active&&s.hasRecorded&&!s.deviceConnected?"Reconnecting":"Connected"):ready?"Disconnect":"Cancel connection"):connectPending?"Cancel connection":"Connect");
+        connect.setEnabled(!active&&!startPending&&(!linking||!c.stopping.get())&&(s==null||!s.writerOpen));
+        settings.setEnabled(!linking&&!connectPending&&!startPending&&!active);
         String problem=RecordingSession.bluetoothProblem(MainActivity.this);
         TerminalLog.changed("bluetooth",problem==null?"Bluetooth on":problem);
-        updateDiscovery(active||startPending,problem);
-        boolean found=problem==null&&(active?s.deviceConnected:lastSeen>0&&SystemClock.elapsedRealtime()-lastSeen<15000);
+        updateDiscovery(linking||connectPending||startPending,problem);
+        boolean found=problem==null&&(active?s.deviceConnected:linking?c.deviceConnected:lastSeen>0&&SystemClock.elapsedRealtime()-lastSeen<15000);
         int color=found?Color.rgb(39,155,91):Color.rgb(158,164,168);
         if(color!=lampColor){GradientDrawable light=new GradientDrawable();light.setShape(GradientDrawable.OVAL);light.setColor(color);lamp.setBackground(light);lamp.setContentDescription(found?"Device found":"Device not found");lampColor=color;}
-        String selected=active?s.sensor:sensor.getText().toString().trim();
-        String e=active?Integer.toString(s.ecgRate):ecg.getText().toString(),a=active?Integer.toString(s.accRate):acc.getText().toString();
+        String selected=linking?c.sensor:sensor.getText().toString().trim();
+        String e=linking?Integer.toString(c.ecgRate):ecg.getText().toString(),a=linking?Integer.toString(c.accRate):acc.getText().toString();
         setText(device,"Movesense · "+selected+"\nECG "+e+" Hz · ACC "+(a.equals("0")?"off":a+" Hz"));
-        if(!active&&found)TerminalLog.changed("device","Found Movesense "+selected);
-        String current=validationError!=null&&!active?validationError:s!=null?s.state:previousOutcome.split("\n")[0];
+        if(!linking&&found)TerminalLog.changed("device","Found Movesense "+selected);
+        String current=validationError!=null&&!active?validationError:active?s.state:linking?c.state:s!=null?s.state:previousOutcome.split("\n")[0];
         if(!active&&validationError==null) {
             if(RecordingFiles.location(MainActivity.this)==null)current="Choose a recording folder in Settings";
             else if(problem!=null)current=problem;
         }
         setText(status,current+"  ·  "+(s==null?"00:00:00":s.timer()));
-        permissions.setVisibility(!active&&(checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)!=PackageManager.PERMISSION_GRANTED||
+        permissions.setVisibility(!linking&&(checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)!=PackageManager.PERMISSION_GRANTED||
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED)?View.VISIBLE:View.GONE);
         String[] messages=TerminalLog.since(terminalCursor);
         boolean atBottom=terminal.getScrollY()+terminal.getHeight()>=details.getHeight()-dp(20);
@@ -85,7 +93,16 @@ public final class MainActivity extends Activity {
         android.content.SharedPreferences values=getPreferences(MODE_PRIVATE);
         sensor.setText(values.getString("sensor","234130000644"));ecg.setText(values.getString("ecg","512"));acc.setText(values.getString("acc","104"));diagnostics.setChecked(values.getBoolean("diagnostics",false));terminalVisible=values.getBoolean("terminal_visible",false);
         Button apply=new Button(this);apply.setId(R.id.apply_settings);apply.setText("Apply");apply.setOnClickListener(v->{if(saveSettings()){validationError=null;showSettings(false);((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(sensor.getWindowToken(),0);stopDiscovery();lastSeen=0;scanRetryAt=0;}});settingsPanel.addView(apply);
-        start=new Button(this);start.setId(R.id.start);start.setText("Start recording");start.setOnClickListener(v->{RecordingSession s=RecordingService.session;if(s!=null&&!s.finished){startService(new Intent(this,RecordingService.class).setAction("stop"));return;}startRecording();});layout.addView(start);
+        connect=new Button(this);connect.setId(R.id.connect);connect.setText("Connect");connect.setOnClickListener(v->{
+            DeviceConnection c=RecordingService.connection;
+            if(connectPending||(c!=null&&!c.finished)){connectPending=false;startService(new Intent(this,RecordingService.class).setAction("disconnect"));return;}
+            connectDevice();
+        });layout.addView(connect);
+        start=new Button(this);start.setId(R.id.start);start.setText("Start recording");start.setEnabled(false);start.setOnClickListener(v->{
+            RecordingSession s=RecordingService.session;
+            if(startPending||(s!=null&&!s.finished)){startService(new Intent(this,RecordingService.class).setAction("stop"));return;}
+            startRecording();
+        });layout.addView(start);
         status=new TextView(this);status.setId(R.id.status);status.setTextSize(15);status.setPadding(0,dp(8),0,dp(18));layout.addView(status);
         permissions=new Button(this);permissions.setId(R.id.permissions);permissions.setText("Open app permissions");permissions.setOnClickListener(v->startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));layout.addView(permissions);
         toggleTerminal=new Button(this);toggleTerminal.setId(R.id.toggle_terminal);toggleTerminal.setText(terminalVisible?"Hide terminal":"Show terminal");
@@ -114,15 +131,24 @@ public final class MainActivity extends Activity {
             getPreferences(MODE_PRIVATE).edit().putString("sensor",sensor.getText().toString().trim()).putString("ecg",Integer.toString(e)).putString("acc",Integer.toString(a)).putBoolean("diagnostics",diagnostics.isChecked()).apply();return true;
         }catch(NumberFormatException error){showError("Enter valid whole-number rates");}catch(IllegalArgumentException error){showError(error.getMessage());}return false;
     }
-    private void startRecording(){
+    private void connectDevice(){
         validationError=null;if(!saveSettings())return;
-        try{RecordingFiles.validate(this,RecordingFiles.location(this));}catch(Exception failure){showSettings(true);showError(failure.getMessage());return;}
         if(checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)!=PackageManager.PERMISSION_GRANTED||checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED){
             requestPermissions(Build.VERSION.SDK_INT>=33?new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT,Manifest.permission.POST_NOTIFICATIONS}:new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT},1);return;
         }
         String problem=RecordingSession.bluetoothProblem(this);if(problem!=null){showError(problem);return;}
-        stopDiscovery();showSettings(false);launchingAfter=RecordingService.session;startPending=true;start.setEnabled(false);start.setText("Starting recording");
-        startForegroundService(new Intent(this,RecordingService.class).setAction("start").putExtra("sensor",sensor.getText().toString().trim()).putExtra("ecg",Integer.parseInt(ecg.getText().toString())).putExtra("acc",Integer.parseInt(acc.getText().toString())).putExtra("diagnostics",diagnostics.isChecked()));
+        stopDiscovery();showSettings(false);connectingAfter=RecordingService.connection;connectPending=true;
+        connect.setText("Cancel connection");start.setEnabled(false);settings.setEnabled(false);
+        startForegroundService(new Intent(this,RecordingService.class).setAction("connect").putExtra("sensor",sensor.getText().toString().trim()).putExtra("ecg",Integer.parseInt(ecg.getText().toString())).putExtra("acc",Integer.parseInt(acc.getText().toString())).putExtra("diagnostics",diagnostics.isChecked()));
+    }
+    private void startRecording(){
+        validationError=null;
+        DeviceConnection c=RecordingService.connection;
+        if(c==null||c.finished||!c.deviceConnected||c.stopping.get())return;
+        try{RecordingFiles.validate(this,RecordingFiles.location(this));}catch(Exception failure){showSettings(true);showError(failure.getMessage());return;}
+        showSettings(false);launchingAfter=RecordingService.session;recordingRequest=RecordingService.recordingRequestsHandled;startPending=true;
+        start.setText("Cancel");start.setEnabled(true);connect.setEnabled(false);
+        startService(new Intent(this,RecordingService.class).setAction("record"));
     }
     private void updateDiscovery(boolean active,String problem){
         if(active||problem!=null){stopDiscovery();if(problem!=null){lastSeen=0;scanRetryAt=0;lastDiscovery=problem;}return;}
@@ -153,7 +179,7 @@ public final class MainActivity extends Activity {
         }catch(Exception failure){showError("Cannot use recording folder: "+failure.getMessage());}
     }
     private void showError(String message){validationError=message;status.setText(message);TerminalLog.changed("validation",message);}
-    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){super.onRequestPermissionsResult(code,permissions,results);if(code==1&&results.length>=2&&results[0]==PackageManager.PERMISSION_GRANTED&&results[1]==PackageManager.PERMISSION_GRANTED)startRecording();else showError("Bluetooth permission required");}
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results){super.onRequestPermissionsResult(code,permissions,results);if(code==1&&results.length>=2&&results[0]==PackageManager.PERMISSION_GRANTED&&results[1]==PackageManager.PERMISSION_GRANTED)connectDevice();else showError("Bluetooth permission required");}
     @Override public void onResume(){super.onResume();main.post(refresh);}
     @Override public void onPause(){main.removeCallbacks(refresh);stopDiscovery();super.onPause();}
     @Override public void onSaveInstanceState(Bundle saved){saved.putString("validation_error",validationError);super.onSaveInstanceState(saved);}

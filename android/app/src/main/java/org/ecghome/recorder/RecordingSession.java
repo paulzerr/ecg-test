@@ -25,6 +25,7 @@ final class RecordingSession {
     volatile String lastConnectionFailure=null;
     volatile int connectionAttempts=0;
     volatile File folder;
+    File connectionEvidence;
     volatile RecordingFiles files;
     volatile JSONObject report;
     private JSONObject metadata;
@@ -41,7 +42,8 @@ final class RecordingSession {
     volatile boolean deviceConnected=false,hasRecorded=false;
     private volatile long recordingSince=0,endedAt=0;
     private String previousEvent="",previousIdentity="";
-    private boolean started=false,everRecorded=false;
+    private boolean started=false,everRecorded=false,ecgWriter=false,accWriter=false;
+    private BoardShim connectedBoard;
     private final JSONArray segments=new JSONArray(),attempts=new JSONArray();
     RecordingSession(Context context,String sensor,int ecgRate,int accRate,boolean diagnostics) {
         this.context=context;this.sensor=sensor;this.ecgRate=ecgRate;this.accRate=accRate;this.diagnostics=diagnostics;
@@ -100,6 +102,7 @@ final class RecordingSession {
         },30,TimeUnit.SECONDS);
         stopping.set(true);
     }
+    void run(BoardShim connected) { connectedBoard=connected;run(); }
     void run() {
         try {
             if(ecgRate<=0 || accRate<0 || sensor==null || sensor.isEmpty())throw new IllegalArgumentException("Select sensor and rates");
@@ -124,6 +127,7 @@ final class RecordingSession {
                     "monotonic_low32","monotonic_high32","utc_low32","utc_high32","receipt_unix_seconds","marker"}))
                 .put("startup_samples_discarded",0).put("diagnostics_requested",diagnostics);
             write("metadata.json",metadata);checkpoint(false);
+            if(stopping.get())return;
             BrainFlowInputParams params=new BrainFlowInputParams();
             if(sensor.contains(":"))params.mac_address=sensor.trim().toUpperCase(java.util.Locale.ROOT);else params.serial_number=sensor.replace("Movesense ","").trim();
             params.other_info=new JSONObject().put("evidence_folder",evidence.getAbsolutePath())
@@ -131,10 +135,17 @@ final class RecordingSession {
                 .put("stall_seconds",10).toString();
             org.simpleble.android.bridge.ScanCallback.setScanTarget(params.mac_address.isEmpty()?"Movesense "+params.serial_number:null,
                 params.mac_address.isEmpty()?null:params.mac_address);
-            board=new BoardShim(1003,params);board.prepare_session();writerOpen=true;
-            board.config_board(new JSONObject().put("ecg_rate",ecgRate).put("acc_rate",accRate).toString());
-            board.add_streamer(files.writer("ecg"),0);
-            if(accRate>0)board.add_streamer(files.writer("acc"),1);
+            if(connectedBoard==null) {
+                board=new BoardShim(1003,params);board.prepare_session();
+                board.config_board(new JSONObject().put("ecg_rate",ecgRate).put("acc_rate",accRate).toString());
+            }else {
+                board=connectedBoard;
+                board.config_board("recording_context:"+new JSONObject().put("evidence_folder",connectionEvidence.getAbsolutePath())
+                    .put("diagnostics_path",diagnostics?new File(folder,"debug.jsonl").getAbsolutePath():""));
+            }
+            if(stopping.get())return;
+            board.add_streamer(files.writer("ecg"),0);ecgWriter=true;writerOpen=true;
+            if(accRate>0){board.add_streamer(files.writer("acc"),1);accWriter=true;}
             if(stopping.get())return;
             board.start_stream(Math.max(1024,Math.max(ecgRate,accRate)*30));started=true;writerOpen=true;
             long generation=0,stalledSince=0;String history="";
@@ -162,10 +173,13 @@ final class RecordingSession {
                         (accRate==0||now-arrival.getLong("acc")<10_000_000_000L);
                     stalledSince=inputFresh && !fresh?(stalledSince==0?now:stalledSince):0;
                     if(stalledSince!=0 && now-stalledSince>10_000_000_000L)throw new IOException("Input continues but files stopped progressing");
-                    state=problem!=null?problem:fresh?"recording":"starting";everRecorded|=fresh;
-                    if(fresh&&!hasRecorded){recordingSince=SystemClock.elapsedRealtimeNanos();hasRecorded=true;}
+                    synchronized(this) {
+                        if(stopping.get())break;
+                        state=problem!=null?problem:fresh?"recording":"starting";everRecorded|=fresh;
+                        if(fresh&&!hasRecorded){recordingSince=SystemClock.elapsedRealtimeNanos();hasRecorded=true;}
+                    }
                 }else {
-                    state=problem==null?nativeState:problem;
+                    synchronized(this){if(stopping.get())break;state=problem==null?(nativeState.equals("connected")?"starting":nativeState):problem;}
                     if(nativeState.equals("stopped"))throw new IOException("Acquisition stopped unexpectedly");
                 }
                 String change=state.equals("recording")?"Recording ECG "+ecgRate+" / ACC "+accRate+" Hz; segment "+status.optLong("generation"):
@@ -187,21 +201,27 @@ final class RecordingSession {
             }catch(Exception|LinkageError failure){error=(error==null?"":error+"; ")+"Native stop failed: "+failure;}
             finally {
                 if(board!=null)try{
-                    if(board.is_prepared())board.release_session();
+                    if(connectedBoard==null) {
+                        if(board.is_prepared())board.release_session();
+                        org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
+                    }else {
+                        if(ecgWriter){board.delete_streamer(files.writer("ecg"),0);ecgWriter=false;}
+                        if(accWriter){board.delete_streamer(files.writer("acc"),1);accWriter=false;}
+                    }
                     board=null;writerOpen=false;
-                    org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
                 }catch(Exception|LinkageError failure){error=(error==null?"":error+"; ")+"Native release failed: "+failure;}
             }
             if(deadline!=null)deadline.cancel(false);
             deadlines.shutdown();
             try {
-                if(!everRecorded && error==null)error="Stopped before fresh output from all streams"+
-                    (lastConnectionFailure==null?"":". Last connection failure: "+lastConnectionFailure);
+                if(!started)status=null;
                 if(status!=null && !status.isNull("error") && (error==null || !error.contains(status.getString("error"))))
                     error=(error==null?"":error+"; ")+status.getString("error");
-                state=error==null?"stopped":"failed";
+                state=error==null?(everRecorded?"stopped":"cancelled"):"failed";
                 JSONObject completion=new JSONObject().put("state",state).put("error",error==null?JSONObject.NULL:error)
-                    .put("ever_recorded",everRecorded).put("writer_closed",!writerOpen);
+                    .put("ever_recorded",everRecorded).put("writer_closed",!writerOpen)
+                    .put("acquisition_started",started)
+                    .put("data_arrived",started&&status!=null&&(status.getJSONObject("source").getJSONObject("received").optLong("ecg")>0||status.getJSONObject("source").getJSONObject("received").optLong("acc")>0));
                 if(status!=null) {
                     JSONObject source=status.getJSONObject("source"),forwarded=new JSONObject();
                     forwarded.put("ecg",status.getJSONArray("samples").getLong(0));
@@ -211,9 +231,23 @@ final class RecordingSession {
                         .put("forwarded",forwarded).put("generation",status.getLong("generation"))
                         .put("queued_batches",status.getLong("queued_batches")).put("diagnostics",status.getJSONObject("diagnostics"));
                 }
+                if(!started) {
+                    JSONObject accepted=new JSONObject(),zero=new JSONObject();
+                    for(String key:accRate>0?new String[]{"ecg","acc"}:new String[]{"ecg"}) {
+                        accepted.put(key,new JSONObject().put("samples",0).put("batches",0)
+                            .put("sha256","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+                        zero.put(key,0);
+                    }
+                    completion.put("accepted",accepted).put("received",zero).put("forwarded",zero).put("rejected",zero);
+                }
                 if(folder!=null) {
                     writeHistory();write("completion.json",completion);
                     if(!writerOpen && status!=null)verify();
+                    else if(!writerOpen&&files!=null) {
+                        files.sync();
+                        write("assessment.json",new JSONObject().put("driver_to_file","NO_DATA")
+                            .put("completion",state).put("upstream_sample_loss","UNKNOWN"));
+                    }
                 }
             }catch(Exception failure){error=(error==null?"":error+"; ")+"Final verification/persistence failed: "+failure;state="failed";
                 try{if(folder!=null){
@@ -226,7 +260,7 @@ final class RecordingSession {
             try {if(files!=null)checkpoint(!writerOpen);}
             catch(Exception failure){error=(error==null?"":error+"; ")+"Session JSON failed: "+failure;state="failed";
                 android.util.Log.e("Movesense",error,failure);}
-            deviceConnected=false;endedAt=SystemClock.elapsedRealtimeNanos();event(state+(error==null?"; file verification PASS":"; "+error));finished=true;
+            deviceConnected=false;endedAt=SystemClock.elapsedRealtimeNanos();event(state+(error==null?(everRecorded?"; file verification PASS":"; recording startup cancelled"):"; "+error));finished=true;
         }
     }
     String timer() {
@@ -235,6 +269,15 @@ final class RecordingSession {
     }
     private void event(String message){TerminalLog.add(message);}
     private void checkpoint(boolean complete)throws Exception {
+        if(connectionEvidence!=null) {
+            File[] snapshots=connectionEvidence.listFiles();
+            if(snapshots==null)throw new IOException("Cannot read connection evidence");
+            File destination=new File(folder,"device-before");
+            for(File snapshot:snapshots)if(snapshot.getName().endsWith(".json")) {
+                File target=new File(destination,snapshot.getName());
+                if(!target.exists())Files.copy(snapshot.toPath(),target.toPath());
+            }
+        }
         JSONObject result=new JSONObject().put("format","ecg-home-session-1").put("name",files.name)
             .put("state",complete?state:"recording").put("error",error==null?JSONObject.NULL:error)
             .put("metadata",metadata).put("attempts",attempts).put("segments",segments);

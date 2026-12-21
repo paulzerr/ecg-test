@@ -13,6 +13,79 @@ shim.BoardShim.disable_board_logger()
 from ecg_recorder.native_session import NativeMovesenseSession
 from ecg_recorder.brainflow_format import file_batches
 
+def managed_connection_case():
+    """Software contract test only; no radio or virtual peripheral is involved."""
+    import hashlib
+    from ecg_recorder.brainflow_format import fingerprint
+    params=shim.BrainFlowInputParams();params.serial_number='fixture'
+    params.other_info=json.dumps({'evidence_folder':folder,'scan_seconds':.01})
+    board=shim.BoardShim(1003,params);board.prepare_session()
+    def status():return json.loads(board.config_board('status'))
+    def wait(predicate,seconds=4):
+        deadline=time.monotonic()+seconds
+        while time.monotonic()<deadline:
+            current=status()
+            assert current['error'] is None,current
+            if predicate(current):return current
+            time.sleep(.005)
+        raise AssertionError(status())
+    reports=[]
+    try:
+        board.config_board('{"ecg_rate":512,"acc_rate":104}')
+        board.config_board('connect')
+        if mode.startswith('cancel_'):
+            if mode=='cancel_capability':
+                wait(lambda x:Path(folder,'commands.log').exists() and any(
+                    bytes.fromhex(line)[0]==4 for line in Path(folder,'commands.log').read_text().splitlines()))
+            else:wait(lambda x:x['state']=='connecting')
+            board.release_session()
+            commands=Path(folder,'commands.log')
+            if commands.exists():assert not any(bytes.fromhex(x)[0]==1 for x in commands.read_text().splitlines())
+            Path(folder,'result.json').write_text(json.dumps({'state':'cancelled'}))
+            return
+        ready=wait(lambda x:x['state']=='connected');generation=ready['generation']
+        time.sleep(.05)
+        assert status()['samples']==[0,0]
+        commands=Path(folder,'commands.log').read_text().splitlines()
+        assert not any(bytes.fromhex(line)[0]==1 for line in commands),commands
+        for cycle in range(2):
+            writers={key:f"file://{Path(folder,f'{cycle}-{key}.tsv')}:w" for key in ('ecg','acc')}
+            board.config_board('recording_context:'+json.dumps({'evidence_folder':folder}))
+            for preset,key in enumerate(writers):board.add_streamer(writers[key],preset)
+            board.start_stream(4096)
+            if mode=='managedcancel' and cycle==0:time.sleep(.02)
+            elif mode=='managedfirststream':
+                partial=wait(lambda x:x['samples'][0]>0)
+                assert partial['state']=='starting' and partial['samples'][1]==0,partial
+            else:wait(lambda x:x['state']=='recording' and min(x['samples'])>0)
+            before=time.monotonic();board.stop_stream();elapsed=time.monotonic()-before
+            stopped=status()
+            assert elapsed<2,(elapsed,stopped)
+            assert stopped['state']=='connected' and stopped['generation']==generation,stopped
+            assert stopped['queued_batches']==0,stopped
+            time.sleep(.08);assert status()['samples']==stopped['samples']
+            for preset,key in enumerate(writers):
+                board.delete_streamer(writers[key],preset)
+                digest=hashlib.sha256();samples=batches=0
+                for batch,index,number,gen in file_batches(Path(folder,f'{cycle}-{key}.tsv'),key):
+                    digest.update(fingerprint(batch,index,number,gen));samples+=batch.count;batches+=1
+                expected=stopped['source']['accepted'][key]
+                assert expected=={'samples':samples,'batches':batches,'sha256':digest.hexdigest()},(key,expected)
+                assert stopped['samples'][preset]==samples
+            reports.append(stopped)
+        commands=[bytes.fromhex(x) for x in Path(folder,'commands.log').read_text().splitlines()]
+        subscriptions=[x[1] for x in commands if x[0]==1]
+        unsubscriptions=[x[1] for x in commands if x[0]==2]
+        assert subscriptions==unsubscriptions,(subscriptions,unsubscriptions)
+        assert len(subscriptions)==len(set(subscriptions)),subscriptions
+    finally:
+        if board.is_prepared():board.release_session()
+    Path(folder,'result.json').write_text(json.dumps({'state':'stopped','cycles':reports}))
+
+if mode in ('managed','managedcancel','managedfirststream','cancel_connect','cancel_capability'):
+    managed_connection_case()
+    sys.exit(0)
+
 async def main():
     class PipeSession(NativeMovesenseSession):
         def _board_params(self,params):

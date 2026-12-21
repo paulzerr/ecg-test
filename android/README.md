@@ -42,13 +42,21 @@ original Apache 2.0 license notices.
 
 Install the APK on a physical Android 12+ phone. Close other sensor apps, grant
 Bluetooth permissions, open **Settings**, enter the serial/address and requested
-rates and choose a recording folder, then Apply and Start. The folder choice is
+rates and choose a recording folder, then Apply, **Connect**, and **Start recording**. The folder choice is
 required before the first recording and persists across launches. Android grants
 access only to the selected folder; broad storage permission is unnecessary.
 Diagnostics is in Settings. The lamp indicates a recent
 matching advertisement while idle, or an active device connection during acquisition.
-The main button is disabled while starting, then becomes Stop after recording begins.
-The notification Stop action also cancels startup/retries. The timer begins with
+Connect verifies identity and supported settings without starting measurements or
+creating recording files. Record stays disabled until this check completes.
+While connecting, the connection button becomes **Cancel connection**. While
+recording starts, the recording button remains enabled as **Cancel**, then becomes
+**Stop recording** after every enabled stream has fresh file output. Stop closes
+and verifies that capture's files while retaining the device connection; Record
+can start another capture without reconnecting. Disconnect is available while
+connected and idle. Settings changes require disconnecting first.
+The notification provides the corresponding Cancel, Stop recording or Disconnect
+action. A repeated Stop cannot disconnect an idle retained connection. The timer begins with
 fresh committed output and includes any later reconnect downtime. A scrollable
 terminal panel appends numbered, timestamped Bluetooth/device, connection, file
 and verification messages in order. Existing lines never change. A single
@@ -64,7 +72,7 @@ current connection segment. It is not a power-loss durability guarantee.
 Temporary discovery/connection failures keep retrying until Stop, without an
 automatic overall startup deadline. Explicit acquisition/file failures still
 end the session; individual operation and Stop deadlines remain in place.
-Bluetooth power is checked before Start and during acquisition. Discovery gets
+Bluetooth power is checked before Connect and during acquisition. Discovery gets
 a fresh Android scanner for each attempt, so enabling Bluetooth after an earlier
 off state does not require restarting the app. Exact name/address scan filters
 allow discovery with the screen off. GATT read/write failures retain their Android
@@ -91,7 +99,9 @@ open independent read handles through the same Android folder grant. Reads do
 not share the writer's file position. Providers without seekable
 files fail explicitly. A private working journal holds lifecycle and diagnostic
 information during acquisition. Finalization merges it into the single public
-JSON and removes the private journal. The public JSON is named
+JSON and removes the private recording journal. Private pre-connection evidence
+is held across captures so each final JSON can include the original connection
+state; this does not add files to the chosen recording folder. The public JSON is named
 `_session.partial.json` until finalization. A crash retains that unfinished file
 and the journal; it is not reported as a verified recording.
 
@@ -118,7 +128,10 @@ if the earlier native writer could not be confirmed closed. A 30-second
 Stop timeout leaves files explicitly unverified while native cleanup is still
 running. Discovery checks Stop between polls; an OS Bluetooth call already in
 progress can still delay cleanup. Files are declared closed only after successful
-native release, and verification never runs while they remain open.
+streamer removal (or native release on the legacy path), and verification never
+runs while they remain open. Cancellation before subscription starts is recorded
+as `cancelled`, `acquisition_started: false`, `data_arrived: false`, with `NO_DATA`
+assessment. If samples arrived before cancellation, their actual counts are kept.
 
 ## Tests
 
@@ -154,8 +167,9 @@ These opt-in tests operate the phone radio and actual app. They reproduce native
 initialization while Bluetooth is off, enable without process restart, record
 ECG512 + ACC104 for 60 seconds including 45 seconds with the screen off, Stop
 from the notification, reconnect twice after radio power loss, record ECG alone
-with diagnostics, then start a separate normal recording. They also check idle
-device discovery, settings, the changing button, timer, scrollable terminal and
+with diagnostics, then start a separate normal recording. They also check connection without files, two captures on the same connection,
+immediate startup cancellation, connection cancellation and Activity recreation,
+as well as idle device discovery, settings, the changing button, timer, scrollable terminal and
 three-digit filename suffix. Every resulting file
 is checked against the driver's independent counts and original-byte hash.
 They inject a real Start tap: `performClick()` and waking an already-awake phone
@@ -180,8 +194,8 @@ The emulator must support every ABI declared by the APK; the current Google APIs
 x86-64 image also supports ARM64 native translation. Unless `--no-backup` was
 explicitly requested, the script snapshots installed packages/data first. It installs a pinned APK in
 each architecture, selects the recording folder through Android's picker, checks denial of Bluetooth
-permission, and runs fifteen device tests. Those exercise native loading, exact simulated file writing, invalid
-inputs, duplicate Start, rotation, background notification Stop and retries for
+permission, and runs at least seventeen device tests. Those exercise native loading, exact simulated file writing, invalid
+inputs, duplicate Connect, rotation, background notification cancellation and retries for
 an absent address, interrupted-session visibility and unclosed-writer protection.
 Physical Bluetooth recording is exercised separately on the actual phone.
 

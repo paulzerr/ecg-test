@@ -247,6 +247,21 @@ acquisition. Normal mode does not start a log writer. The session reports
 recording only when fresh rows from every enabled stream are visible in its files;
 the native board's acquisition state alone does not establish file progress.
 
+The Android app opts into separate connection ownership by calling
+`config_board("connect")` after preparation and rate configuration. This starts
+discovery, GSP HELLO and capability/configuration reads without subscribing to
+measurements or allocating recording files. Status becomes `connected` only
+after those checks. In this mode `start_stream()` requires a verified connection;
+`stop_stream()` writes UNSUBSCRIBE using each original subscription reference,
+fences later data, drains accepted batches and retains the BLE connection.
+Default Firmware sends no GSP response to UNSUBSCRIBE. Remove each recording's
+file streamers after Stop; `release_session()` disconnects. A new capture resets
+sample counters/hashes while keeping monotonically assigned subscription
+references. The driver refreshes an idle connection before its reference budget
+is exhausted. `recording_context:` supplies each capture's diagnostic path and
+persistent evidence directory while idle; it is rejected during acquisition.
+The Python session API continues to use the original combined start/stop path.
+
 Native `prepare_session()` validates local options; discovery/connection happens
 on the acquisition worker after `start_stream()`. This allows Stop during discovery
 or retry, but differs from drivers that complete connection in `prepare_session()`.
