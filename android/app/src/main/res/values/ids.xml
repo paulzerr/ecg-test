@@ -7,4 +7,5 @@
     <item type="id" name="stop" />
     <item type="id" name="status" />
     <item type="id" name="share_details" />
+    <item type="id" name="permissions" />
 </resources>

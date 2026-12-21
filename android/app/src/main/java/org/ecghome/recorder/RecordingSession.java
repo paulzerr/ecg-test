@@ -1,6 +1,9 @@
 package org.ecghome.recorder;
 
 import android.content.Context;
+import android.Manifest;
+import android.bluetooth.*;
+import android.content.pm.PackageManager;
 import android.os.Process;
 import android.os.SystemClock;
 import brainflow.BoardShim;
@@ -36,6 +39,40 @@ final class RecordingSession {
     RecordingSession(Context context,String sensor,int ecgRate,int accRate,boolean diagnostics) {
         this.context=context;this.sensor=sensor;this.ecgRate=ecgRate;this.accRate=accRate;this.diagnostics=diagnostics;
     }
+    static String bluetoothProblem(Context context) {
+        if(context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)!=PackageManager.PERMISSION_GRANTED ||
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED)
+            return "Bluetooth permission required";
+        BluetoothManager manager=context.getSystemService(BluetoothManager.class);
+        BluetoothAdapter adapter=manager==null?null:manager.getAdapter();
+        if(adapter==null)return "This device does not support Bluetooth";
+        return adapter.isEnabled()?null:"Bluetooth is off. Turn it on to continue.";
+    }
+    static File latestFolder(Context context) {
+        File storage=context.getExternalFilesDir(null);
+        if(storage==null)return null;
+        File latest=null;File[] folders=new File(storage,"recordings").listFiles();
+        if(folders!=null)for(File candidate:folders)
+            if(candidate.isDirectory()&&candidate.getName().endsWith(".brainflow")&&
+                (latest==null||candidate.getName().compareTo(latest.getName())>0))latest=candidate;
+        return latest;
+    }
+    static String previousOutcome(File folder) {
+        if(folder==null)return "Stopped";
+        File completion=new File(folder,"completion.json");
+        String text;
+        try {
+            if(!completion.exists())text="Previous recording was interrupted. Files retained.";
+            else {
+                JSONObject result=new JSONObject(new String(Files.readAllBytes(completion.toPath()),StandardCharsets.UTF_8));
+                text="Previous session: "+result.getString("state");
+                if(!result.isNull("error"))text+="\n"+result.getString("error");
+                if(!result.optBoolean("writer_closed")||!new File(folder,"assessment.json").exists())
+                    text+="\nRecording was not fully verified.";
+            }
+        }catch(IOException|JSONException failure){text="Could not read previous session: "+failure.getMessage();}
+        return text+"\n\n"+folder.getAbsolutePath();
+    }
     synchronized void requestStop() {
         if(stopping.get())return;
         state="stopping";
@@ -52,7 +89,9 @@ final class RecordingSession {
     void run() {
         try {
             if(ecgRate<=0 || accRate<0 || sensor==null || sensor.isEmpty())throw new IllegalArgumentException("Select sensor and rates");
-            File root=new File(context.getExternalFilesDir(null),"recordings");
+            File storage=context.getExternalFilesDir(null);
+            if(storage==null)throw new IOException("Recording storage is unavailable");
+            File root=new File(storage,"recordings");
             folder=new File(root,System.currentTimeMillis()+"_"+UUID.randomUUID()+".brainflow");
             if(!folder.mkdirs())throw new IOException("Could not create session folder");
             File evidence=new File(folder,"device-before");if(!evidence.mkdir())throw new IOException("Could not create evidence folder");
@@ -75,6 +114,8 @@ final class RecordingSession {
             params.other_info=new JSONObject().put("evidence_folder",evidence.getAbsolutePath())
                 .put("diagnostics_path",diagnostics?new File(folder,"debug.jsonl").getAbsolutePath():"")
                 .put("stall_seconds",10).toString();
+            org.simpleble.android.bridge.ScanCallback.setScanTarget(params.mac_address.isEmpty()?"Movesense "+params.serial_number:null,
+                params.mac_address.isEmpty()?null:params.mac_address);
             board=new BoardShim(1003,params);board.prepare_session();writerOpen=true;
             board.config_board(new JSONObject().put("ecg_rate",ecgRate).put("acc_rate",accRate).toString());
             board.add_streamer("file://"+new File(folder,"ecg.tsv").getAbsolutePath()+":w",0);
@@ -91,16 +132,17 @@ final class RecordingSession {
                 String next=segments.toString()+attempts.toString();
                 if(!next.equals(history)){writeHistory();history=next;}
                 String nativeState=status.getString("state");
+                String problem=bluetoothProblem(context);
                 if(nativeState.equals("recording")) {
-                    boolean fresh=fresh("ecg",generation,now)&&(accRate==0||fresh("acc",generation,now));
+                    boolean fresh=problem==null&&fresh("ecg",generation)&&(accRate==0||fresh("acc",generation));
                     JSONObject arrival=status.getJSONObject("last_arrival_ns");
                     boolean inputFresh=now-arrival.getLong("ecg")<10_000_000_000L &&
                         (accRate==0||now-arrival.getLong("acc")<10_000_000_000L);
                     stalledSince=inputFresh && !fresh?(stalledSince==0?now:stalledSince):0;
                     if(stalledSince!=0 && now-stalledSince>10_000_000_000L)throw new IOException("Input continues but files stopped progressing");
-                    state=fresh?"recording":"starting";everRecorded|=fresh;
+                    state=problem!=null?problem:fresh?"recording":"starting";everRecorded|=fresh;
                 }else {
-                    state=nativeState;
+                    state=problem==null?nativeState:problem;
                     if(nativeState.equals("stopped"))throw new IOException("Acquisition stopped unexpectedly");
                 }
                 Thread.sleep(200);
@@ -121,6 +163,7 @@ final class RecordingSession {
                 if(board!=null)try{
                     if(board.is_prepared())board.release_session();
                     board=null;writerOpen=false;
+                    org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
                 }catch(Exception|LinkageError failure){error=(error==null?"":error+"; ")+"Native release failed: "+failure;}
             }
             if(deadline!=null)deadline.cancel(false);
@@ -128,7 +171,8 @@ final class RecordingSession {
             try {
                 if(!everRecorded && error==null)error="Stopped before fresh output from all streams"+
                     (lastConnectionFailure==null?"":". Last connection failure: "+lastConnectionFailure);
-                if(status!=null && !status.isNull("error"))error=status.getString("error");
+                if(status!=null && !status.isNull("error") && (error==null || !error.contains(status.getString("error"))))
+                    error=(error==null?"":error+"; ")+status.getString("error");
                 state=error==null?"stopped":"failed";
                 JSONObject completion=new JSONObject().put("state",state).put("error",error==null?JSONObject.NULL:error)
                     .put("ever_recorded",everRecorded).put("writer_closed",!writerOpen);
@@ -175,8 +219,9 @@ final class RecordingSession {
         write("assessment.json",new JSONObject().put("driver_to_file",anyData?"PASS":"NO_DATA").put("completion",state)
             .put("streams",results).put("upstream_sample_loss","UNKNOWN").put("final_file_sync","PASS"));
     }
-    private boolean fresh(String stream,long generation,long now)throws Exception {
+    private boolean fresh(String stream,long generation)throws Exception {
         long[] boundary=RecordedFile.boundary(new File(folder,stream+".tsv"));
+        long now=System.nanoTime();
         return boundary!=null && boundary[0]==generation && now-boundary[1]>=0 && now-boundary[1]<10_000_000_000L;
     }
     private void updateHistory(String kind,JSONArray entries)throws Exception {

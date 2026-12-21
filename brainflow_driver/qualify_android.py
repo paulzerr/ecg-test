@@ -28,6 +28,7 @@ def main() -> None:
     parser.add_argument("--emulator", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--publish", type=Path)
+    parser.add_argument("--no-backup", action="store_true", help="User-authorized testing without backing up existing packages or data")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=False)
@@ -102,7 +103,7 @@ def main() -> None:
     try:
         for abi in contents["abis"]:
             case = output / abi; case.mkdir()
-            snapshot(case / "before-install")
+            if not args.no_backup:snapshot(case / "before-install")
             print(f"Installing and qualifying {abi}", flush=True)
             command("shell", "am", "force-stop", PACKAGE)
             command("install", "-r", "--abi", abi, str(apk))
@@ -111,7 +112,7 @@ def main() -> None:
             (case / "installed-package.txt").write_text(package)
             if f"primaryCpuAbi={abi}" not in package:
                 raise RuntimeError(f"Installed process architecture is not {abi}")
-            snapshot(case / "before-permissions")
+            if not args.no_backup:snapshot(case / "before-permissions")
             for permission in ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT"):
                 command("shell", "pm", "revoke", PACKAGE, "android.permission." + permission)
             command("shell", "am", "start", "-W", "-f", "0x10008000", "-n", PACKAGE + "/org.ecghome.recorder.MainActivity")
@@ -132,14 +133,15 @@ def main() -> None:
             if int(command("shell", "getprop", "ro.build.version.sdk")) >= 33:
                 command("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
             log = command("shell", "am", "instrument", "-w", "-e", "expected_abi", abi,
+                          "-e", "class", "org.ecghome.recorder.AppFlowTest,org.ecghome.recorder.NativeBoardTest",
                           TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
             (case / "instrumentation.txt").write_bytes(log)
             text = log.decode(errors="replace")
-            if "OK (7 tests)" not in text or "FAILURES!!!" in text:
+            if "OK (10 tests)" not in text or "FAILURES!!!" in text:
                 raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
-            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 7,
+            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 10,
                 "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}
-            print(f"{abi}: permission-denial flow and all 7 installed-app tests passed", flush=True)
+            print(f"{abi}: permission-denial flow and all 10 installed-app tests passed", flush=True)
         if sha(apk) != report["apk_sha256"]:
             raise RuntimeError("Candidate changed during qualification")
         report["passed"] = True
@@ -148,7 +150,7 @@ def main() -> None:
             if destination.is_symlink():
                 raise RuntimeError("Download must be a regular APK file, not a symlink")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists():
+            if destination.exists() and not args.no_backup:
                 shutil.copy2(destination, output / "previous-download.apk")
             staged = destination.with_suffix(".apk.partial")
             shutil.copy2(apk, staged); staged.replace(destination)

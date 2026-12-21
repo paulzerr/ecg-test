@@ -21,6 +21,7 @@ public final class RecordingService extends Service {
             return START_NOT_STICKY;
         }
         if(session!=null && !session.finished)return START_NOT_STICKY;
+        if(session!=null && session.writerOpen){stopSelf();return START_NOT_STICKY;}
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("recording","Recording",NotificationManager.IMPORTANCE_LOW));
         startForeground(1,notification("Starting"),ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"ecghome:recording");

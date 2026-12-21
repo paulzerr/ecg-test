@@ -46,6 +46,20 @@ def patch_android_ble(source, upstream_text, write_source):
 }"""),
         ("    _obj.call_void_method(_method_startScan, callback.get());", "    callback.startScan(_obj.get());"),
     ])
+    patch("PeripheralAndroid.cpp", [
+        ('#include "PeripheralAndroid.h"', '#include "PeripheralAndroid.h"\n#include "types/android/bluetooth/BluetoothAdapter.h"'),
+        ("    _gatt = _device.connectGatt(false, _btGattCallback);", "    _btGattCallback.connected = false;\n    _btGattCallback.services_discovered = false;\n    _services.clear();\n    _gatt = _device.connectGatt(false, _btGattCallback);"),
+        ("        _services = _gatt.getServices();", "        _services = _gatt.getServices();\n        _btGattCallback.services_discovered = true;"),
+        ('        throw SimpleBLE::Exception::OperationFailed("Failed to disconnect from device");\n    }',
+         '        throw SimpleBLE::Exception::OperationFailed("Failed to disconnect from device");\n    }\n    _gatt.close();'),
+        ("bool PeripheralAndroid::is_connected() { return _btGattCallback.connected && _btGattCallback.services_discovered; }", """bool PeripheralAndroid::is_connected() {
+    if (!Android::BluetoothAdapter::getDefaultAdapter().isEnabled()) {
+        _btGattCallback.connected = false;
+        _btGattCallback.services_discovered = false;
+    }
+    return _btGattCallback.connected && _btGattCallback.services_discovered;
+}"""),
+    ])
     patch("bridge/ScanCallback.h", [
         ("    jobject get() const", "    void startScan(jobject scanner);\n    jobject get() const"),
         ("    static jmethodID _constructor;", "    static jmethodID _constructor;\n    static jmethodID _startScan;"),
@@ -125,6 +139,6 @@ def patch_android_ble(source, upstream_text, write_source):
         "    bool services_discovered;", "    std::atomic<bool> services_discovered;")
     cpp = cpp.replace("const bool connected = new_state == 2;", "const bool connected = status == 0 && new_state == 2;")
     cpp = cpp.replace("    obj->connected = connected;", "    obj->connected = connected;\n    if (!connected) obj->services_discovered = false;")
-    cpp = cpp.replace("    obj->services_discovered = true;", "    obj->services_discovered = status == 0;\n    if (status != 0) return;")
+    cpp = cpp.replace("    obj->services_discovered = true;", "    if (status != 0) { obj->services_discovered = false; return; }")
     write_source(source / (base + "bridge/BluetoothGattCallback.h"), header)
     write_source(source / (base + "bridge/BluetoothGattCallback.cpp"), cpp)

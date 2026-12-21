@@ -149,4 +149,36 @@ public class AppFlowTest {
             assertTrue(shared.get(),shared.get().contains("NO_DATA"));
         }finally{instrumentation.removeMonitor(monitor);}
     }
+    @Test public void validationErrorSurvivesRefreshAndRotation()throws Exception {
+        ui(()->{((EditText)activity.findViewById(R.id.ecg_rate)).setText("0");activity.findViewById(R.id.start).performClick();});
+        Thread.sleep(1200);
+        ui(()->assertTrue(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("rates")));
+        ui(()->activity.recreate());waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
+        Thread.sleep(1200);
+        ui(()->assertTrue(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("rates")));
+    }
+    @Test public void unfinishedSessionIsVisibleAfterReopen()throws Exception {
+        java.io.File folder=new java.io.File(instrumentation.getTargetContext().getExternalFilesDir(null),
+            "recordings/9223372036854775807_test-"+System.nanoTime()+".brainflow");
+        assertTrue(folder.mkdirs());RecordingSession previous=RecordingService.session;
+        try {
+            RecordingService.session=null;ui(()->activity.recreate());
+            waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
+            Thread.sleep(1200);
+            ui(()->{
+                String text=((TextView)activity.findViewById(R.id.status)).getText().toString();
+                assertTrue(text,text.contains("Previous recording was interrupted"));assertTrue(text,text.contains(folder.getName()));
+            });
+        }finally{RecordingService.session=previous;assertTrue(folder.delete());}
+    }
+    @Test public void unclosedWriterBlocksAnotherStart()throws Exception {
+        RecordingSession previous=RecordingService.session;
+        RecordingSession unclosed=new RecordingSession(instrumentation.getTargetContext(),"unused",512,104,false);
+        unclosed.finished=true;unclosed.writerOpen=true;unclosed.state="failed";unclosed.error="Native release failed";
+        try {
+            RecordingService.session=unclosed;Thread.sleep(1200);
+            ui(()->assertFalse(activity.findViewById(R.id.start).isEnabled()));
+        }finally{RecordingService.session=previous;}
+    }
+
 }

@@ -1,0 +1,154 @@
+package org.ecghome.recorder;
+
+import android.app.*;
+import android.bluetooth.*;
+import android.content.*;
+import android.os.ParcelFileDescriptor;
+import android.widget.*;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import brainflow.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import org.json.*;
+import org.junit.*;
+import org.junit.runner.RunWith;
+import org.junit.runners.MethodSorters;
+import static org.junit.Assert.*;
+
+/** Opt-in recordings through the actual app, phone radio and physical sensor. */
+@RunWith(AndroidJUnit4.class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+public class PhysicalRecordingTest {
+    private final Instrumentation instrumentation=InstrumentationRegistry.getInstrumentation();
+    private final Context context=instrumentation.getTargetContext();
+    private MainActivity activity;
+    private BluetoothAdapter adapter;
+    private String sensor;
+    private void waitFor(BooleanSupplier condition,long milliseconds)throws Exception {
+        long end=System.nanoTime()+milliseconds*1_000_000;
+        while(!condition.getAsBoolean() && System.nanoTime()<end)Thread.sleep(100);
+        RecordingSession session=RecordingService.session;
+        assertTrue("Timed out: "+(session==null?"no session":session.state+"; "+session.error+"; "+session.lastConnectionFailure),condition.getAsBoolean());
+    }
+    private void ui(Runnable action){instrumentation.runOnMainSync(action);}
+    private void shell(String command)throws Exception {
+        try(ParcelFileDescriptor result=instrumentation.getUiAutomation().executeShellCommand(command);
+            InputStream input=new ParcelFileDescriptor.AutoCloseInputStream(result)){while(input.read()!=-1){} }
+    }
+    private void bluetooth(boolean enabled)throws Exception {
+        shell("svc bluetooth "+(enabled?"enable":"disable"));
+        waitFor(()->adapter.getState()==(enabled?BluetoothAdapter.STATE_ON:BluetoothAdapter.STATE_OFF),20_000);
+    }
+    private JSONObject read(File file)throws Exception {
+        return new JSONObject(new String(Files.readAllBytes(file.toPath()),StandardCharsets.UTF_8));
+    }
+    @Before public void before()throws Exception {
+        sensor=InstrumentationRegistry.getArguments().getString("physical_sensor");
+        Assume.assumeTrue("Specify physical_sensor to authorize real recording",sensor!=null&&!sensor.isEmpty());
+        shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard");
+        adapter=context.getSystemService(BluetoothManager.class).getAdapter();assertNotNull(adapter);
+        if(RecordingService.session!=null&&!RecordingService.session.finished)throw new AssertionError("Recording already active");
+        activity=(MainActivity)instrumentation.startActivitySync(new Intent(context,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        ui(()->{
+            ((EditText)activity.findViewById(R.id.sensor)).setText(sensor);
+            ((EditText)activity.findViewById(R.id.ecg_rate)).setText("512");
+            ((EditText)activity.findViewById(R.id.acc_rate)).setText("104");
+            ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(false);
+        });
+    }
+    @After public void after()throws Exception {
+        if(sensor==null)return;
+        shell("input keyevent KEYCODE_WAKEUP");
+        RecordingSession session=RecordingService.session;
+        if(session!=null&&!session.finished){session.requestStop();waitFor(()->session.finished,40_000);}
+        if(activity!=null)ui(()->activity.finish());
+    }
+    private RecordingSession start()throws Exception {
+        waitFor(()->{AtomicReference<Boolean> enabled=new AtomicReference<>();ui(()->enabled.set(activity.findViewById(R.id.start).isEnabled()));return enabled.get();},5000);
+        RecordingSession previous=RecordingService.session;
+        ui(()->activity.findViewById(R.id.start).performClick());
+        waitFor(()->RecordingService.session!=null&&RecordingService.session!=previous,5_000);
+        RecordingSession session=RecordingService.session;
+        waitFor(()->session.state.equals("recording")||session.finished,65_000);
+        assertFalse("Start failed: "+session.error+"; "+session.lastConnectionFailure,session.finished);
+        return session;
+    }
+    private void healthy(RecordingSession session,long milliseconds)throws Exception {
+        long end=System.nanoTime()+milliseconds*1_000_000L;
+        while(System.nanoTime()<end){assertFalse(session.error,session.finished);assertEquals("recording",session.state);Thread.sleep(200);}
+    }
+    private JSONObject stop(RecordingSession session)throws Exception {
+        ui(()->activity.findViewById(R.id.stop).performClick());
+        waitFor(()->session.finished,40_000);
+        assertEquals(session.error,"stopped",session.state);assertFalse(session.writerOpen);
+        JSONObject assessment=read(new File(session.folder,"assessment.json"));
+        assertEquals(assessment.toString(),"PASS",assessment.getString("driver_to_file"));
+        assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("ecg").getLong("samples")>0);
+        return assessment;
+    }
+    @Test public void aBluetoothOffThenOnRecordsWithScreenOff()throws Exception {
+        bluetooth(false);
+        // Construct the native backend while off, reproducing the original cache bug.
+        File evidence=new File(context.getCacheDir(),"off-evidence-"+System.nanoTime());assertTrue(evidence.mkdir());
+        BrainFlowInputParams params=new BrainFlowInputParams();params.serial_number=sensor;
+        params.other_info=new JSONObject().put("evidence_folder",evidence.getAbsolutePath()).toString();
+        BoardShim board=new BoardShim(1003,params);board.prepare_session();
+        try {
+            board.start_stream(1024);
+            waitFor(()->{try{return new JSONObject(board.config_board("status")).getInt("attempt_count")>0&&
+                new JSONObject(board.config_board("attempt:0")).optString("reason","").contains("Bluetooth is off");
+            }catch(Exception failure){throw new AssertionError(failure);}},5_000);
+        }finally{board.release_session();}
+        RecordingSession previous=RecordingService.session;
+        ui(()->activity.findViewById(R.id.start).performClick());
+        AtomicReference<String> message=new AtomicReference<>();
+        Thread.sleep(1200);ui(()->message.set(((TextView)activity.findViewById(R.id.status)).getText().toString()));
+        assertTrue(message.get(),message.get().contains("Bluetooth is off"));assertSame(previous,RecordingService.session);
+        bluetooth(true);RecordingSession session=start();healthy(session,15_000);
+        ui(()->activity.moveTaskToBack(true));shell("input keyevent KEYCODE_SLEEP");
+        healthy(session,45_000);
+        shell("input keyevent KEYCODE_WAKEUP");
+        // Use the same notification action available to the user while backgrounded.
+        boolean sent=false;
+        for(android.service.notification.StatusBarNotification entry:context.getSystemService(NotificationManager.class).getActiveNotifications()) {
+            Notification.Action[] actions=entry.getNotification().actions;
+            if(actions!=null&&actions.length>0){actions[0].actionIntent.send();sent=true;break;}
+        }
+        assertTrue("Missing notification Stop",sent);waitFor(()->session.finished,40_000);
+        assertEquals(session.error,"stopped",session.state);assertFalse(session.writerOpen);
+        JSONObject assessment=read(new File(session.folder,"assessment.json"));
+        assertEquals(assessment.toString(),"PASS",assessment.getString("driver_to_file"));
+        assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("ecg").getLong("samples")>=25_000);
+        assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("acc").getLong("samples")>=5_000);
+    }
+    @Test public void bBluetoothPowerLossReconnectsSameSession()throws Exception {
+        bluetooth(true);RecordingSession session=start();
+        for(int cycle=0;cycle<2;cycle++) {
+            Thread.sleep(5000);bluetooth(false);
+            waitFor(()->session.state.contains("Bluetooth is off")||session.finished,4000);assertFalse(session.error,session.finished);
+            Thread.sleep(3000);bluetooth(true);
+            waitFor(()->session.state.equals("recording")||session.finished,65_000);assertFalse(session.error,session.finished);
+        }
+        Thread.sleep(10_000);stop(session);
+        JSONArray segments=new JSONArray(new String(Files.readAllBytes(new File(session.folder,"segments.json").toPath()),StandardCharsets.UTF_8));
+        assertTrue(segments.toString(),segments.length()>=3);
+    }
+    @Test public void cEcgOnlyDiagnosticsThenAnotherNormalStart()throws Exception {
+        bluetooth(true);ui(()->{
+            ((EditText)activity.findViewById(R.id.acc_rate)).setText("0");
+            ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(true);
+        });
+        RecordingSession first=start();Thread.sleep(10_000);stop(first);
+        assertFalse(new File(first.folder,"acc.tsv").exists());assertTrue(new File(first.folder,"debug.jsonl").length()>0);
+        ui(()->{
+            ((EditText)activity.findViewById(R.id.acc_rate)).setText("104");
+            ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(false);
+        });
+        RecordingSession second=start();Thread.sleep(10_000);stop(second);
+        assertNotEquals(first.folder,second.folder);assertFalse(new File(second.folder,"debug.jsonl").exists());
+    }
+}
