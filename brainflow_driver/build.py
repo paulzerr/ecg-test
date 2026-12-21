@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tarfile
 
+from android_ble_patches import patch_android_ble
+
 VERSION = "5.24.0"
 COMMIT = "915009afb0a0ea41095dc9cf90e28a99bef8c38f"
 
@@ -101,6 +103,7 @@ extern "C" const char *gsp_simpleble_last_error(void) { return gsp_error.c_str()
     original = original.replace('void set_jvm(JavaVM* jvm) { SimpleJNI::VM::jvm(jvm); }',
         'void set_jvm(JavaVM* jvm) { SimpleJNI::VM::jvm(jvm); SimpleJNI::Registrar::get().preload(SimpleJNI::VM::env()); }')
     write_source(source / advanced, original)
+    patch_android_ble(source, upstream_text, write_source)
     for file, names in (("adapter.cpp", ("scan_start", "scan_stop")),
                         ("peripheral.cpp", ("connect", "disconnect", "read_descriptor", "notify", "unsubscribe", "write_request"))):
         original = upstream_text(f"third_party/SimpleBLE/simplecble/src/{file}")

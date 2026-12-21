@@ -202,6 +202,7 @@ class MovesenseNativeBoard : public CheckedBoard
     void connect ()
     {
         if (!init_dll_loader ()) throw std::runtime_error ("BrainFlow SimpleBLE library unavailable");
+        if (!simpleble_adapter_is_bluetooth_enabled ()) throw TransportError ("Bluetooth is off or unavailable");
         if (size_t (adapter_index) >= simpleble_adapter_get_count ()) throw TransportError ("No selected Bluetooth adapter");
         adapter = simpleble_adapter_get_handle (adapter_index);
         if (!adapter) throw TransportError ("Bluetooth adapter unavailable");

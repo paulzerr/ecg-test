@@ -54,6 +54,7 @@ void produce (Device *d)
 extern "C"
 {
 const char *gsp_simpleble_last_error () { return "org.bluez.Error.Failed: fixture connection rejected"; }
+bool simpleble_adapter_is_bluetooth_enabled () { return mode () != "powered_off"; }
 size_t simpleble_adapter_get_count () { return 1; }
 simpleble_adapter_t simpleble_adapter_get_handle (size_t) { return reinterpret_cast<void *> (1); }
 void simpleble_adapter_release_handle (simpleble_adapter_t) {}

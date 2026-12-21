@@ -101,6 +101,7 @@ class NativeSessionTests(unittest.TestCase):
     def test_native_disconnect_reconnect_keeps_segments(self):self.run_case('disconnect')
     def test_missing_acc_never_reports_recording(self):self.run_case('silentacc')
     def test_stop_during_discovery_retry(self):self.run_case('absent')
+    def test_bluetooth_off_is_not_reported_as_sensor_not_found(self):self.run_case('powered_off')
     def test_serial_prefix_does_not_select_another_sensor(self):self.run_case('serial_prefix')
     def test_original_connection_error_is_retained_in_attempt_history(self):self.run_case('connect_fail')
     def test_existing_connection_is_not_taken_over(self):self.run_case('already_connected')

@@ -43,7 +43,7 @@ async def main():
         elif mode=='silentacc':
             await asyncio.sleep(2.9)
             assert not s._ever_recorded
-        elif mode in ('absent','serial_prefix','connect_fail','write_fail'):
+        elif mode in ('absent','serial_prefix','connect_fail','write_fail','powered_off'):
             await asyncio.sleep(.25)
         elif mode=='blockedwriter':
             await asyncio.sleep(.7)
@@ -63,6 +63,9 @@ async def main():
         assert not Path(folder,'commands.log').exists()
     if mode=='connect_fail':
         assert any('org.bluez.Error.Failed: fixture connection rejected' in a.get('reason','') for a in s.attempts),s.attempts
+    if mode=='powered_off':
+        assert any('Bluetooth is off' in a.get('reason','') for a in s.attempts),s.attempts
+        assert not Path(folder,'commands.log').exists()
     if mode=='already_connected':
         assert not Path(folder,'commands.log').exists()
         assert s.attempts[-1]['cleanup']['disconnected'] is None,s.attempts
