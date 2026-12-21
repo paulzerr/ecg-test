@@ -1,5 +1,7 @@
 # Android APK delivery
 
+- The user permanently authorizes APK installation and updates without snapshots
+  or backups. Do not ask again or make either unless the user requests it.
 - Never serve the build-output APK directly or link the download to it. Building
   a new APK must not replace the last qualified download.
 - `assembleDebug` must pass `verifyDebugApk`, including `libjnidispatch.so` and
