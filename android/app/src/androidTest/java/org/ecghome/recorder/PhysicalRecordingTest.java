@@ -68,6 +68,7 @@ public class PhysicalRecordingTest {
         if(activity!=null)ui(()->activity.finish());
     }
     private RecordingSession start()throws Exception {
+        shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard");
         waitFor(()->{AtomicReference<Boolean> enabled=new AtomicReference<>();ui(()->enabled.set(activity.findViewById(R.id.start).isEnabled()));return enabled.get();},5000);
         RecordingSession previous=RecordingService.session;
         ui(()->activity.findViewById(R.id.start).performClick());

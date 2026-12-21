@@ -3,7 +3,8 @@
 Android 12+ test app using the shared C++ GSP driver, private BrainFlow board
 1003. Defaults: ECG512 + requested ACC104. Native values and original device
 and host timestamps are written directly by BrainFlow. No resampling or format
-conversion occurs. This is a test app; physical phone qualification is pending.
+conversion occurs. This is a test app. The opt-in physical-phone tests below qualify specific
+builds and devices; they do not establish reliability on every Android phone.
 
 ## Build
 
@@ -52,6 +53,11 @@ current connection segment. It is not a power-loss durability guarantee.
 Temporary discovery/connection failures keep retrying until Stop, without an
 automatic overall startup deadline. Explicit acquisition/file failures still
 end the session; individual operation and Stop deadlines remain in place.
+Bluetooth power is checked before Start and during acquisition. Discovery gets
+a fresh Android scanner for each attempt, so enabling Bluetooth after an earlier
+off state does not require restarting the app. Exact name/address scan filters
+allow discovery with the screen off. GATT read/write failures retain their Android
+status instead of being accepted as successful.
 During retries, the screen shows the attempt number and latest failed attempt's
 reason. An empty recording is reported as `NO_DATA`; zero samples do not imply
 that independent counters disagree. A true disagreement includes the actual
@@ -77,7 +83,10 @@ not implied by a matching file. Long ECG batch intervals are reported separately
 
 No periodic fsync or crash-loss bound is claimed. A killed process leaves an
 unfinished recording; a later Start creates a new session. There is no automatic
-restart/resume, silent sensor reset, rate lowering or gap filling. A 30-second
+restart/resume, silent sensor reset, rate lowering or gap filling. Reopening
+shows an interrupted previous session and retains its files. Selected inputs and
+validation messages survive normal activity recreation. A new Start is blocked
+if the earlier native writer could not be confirmed closed. A 30-second
 Stop timeout leaves files explicitly unverified while native cleanup is still
 running. Discovery checks Stop between polls; an OS Bluetooth call already in
 progress can still delay cleanup. Files are declared closed only after successful
@@ -93,9 +102,31 @@ JVM tests exercise exact int32/float32 words, non-finite values, clocks, readine
 truncation, corruption, missing tails and Stop during blocked metadata persistence.
 Instrumented tests load the real native
 Android driver without starting Bluetooth, then feed simulated frames through
-the Android BrainFlow writer and verify them independently. They do not qualify
-physical phone Bluetooth, foreground lifecycle, screen-off recording or reconnects.
-Those require recordings with the actual sensor and phone.
+the Android BrainFlow writer and verify them independently. App-flow tests cover
+permission denial, input errors, rotation, notification Stop, retrying an absent
+address, interrupted sessions and refusing Start after an unclosed writer. No
+virtual Movesense peripheral is used.
+
+With a real phone and worn Movesense attached/available, explicitly run:
+
+```bash
+adb -s PHONE_SERIAL install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s PHONE_SERIAL install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s PHONE_SERIAL shell am instrument -w \
+  -e class org.ecghome.recorder.PhysicalRecordingTest \
+  -e physical_sensor MOVESENSE_SERIAL \
+  org.ecghome.recorder.test.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+These opt-in tests operate the phone radio and actual app. They reproduce native
+initialization while Bluetooth is off, enable without process restart, record
+ECG512 + ACC104 for 60 seconds including 45 seconds with the screen off, Stop
+from the notification, reconnect twice after radio power loss, record ECG alone
+with diagnostics, then start a separate normal recording. Every resulting file
+is checked against the driver's independent counts and original-byte hash.
+They leave Bluetooth on; restore the desired phone power state after testing.
+Keep test logs, final APK hash, recordings and independent post-recording checks
+together. Run the exact final APK after production code changes.
 
 ## Qualify and publish the exact APK
 
@@ -104,17 +135,31 @@ With an authorized test emulator running and the APK/test APK built:
 ```bash
 .venv/bin/python brainflow_driver/qualify_android.py --emulator emulator-5560 \
   --output artifacts/android-qualification-UNIQUE \
+  --no-backup \
   --publish artifacts/apk-download/movesense.apk
 ```
 
 The emulator must support every ABI declared by the APK; the current Google APIs
-x86-64 image also supports ARM64 native translation. The script snapshots the
-original installed packages/data before replacement, installs a pinned APK in
-each architecture, checks denial of Bluetooth permission, and runs seven device
+x86-64 image also supports ARM64 native translation. Unless `--no-backup` was
+explicitly requested, the script snapshots installed packages/data first. It installs a pinned APK in
+each architecture, checks denial of Bluetooth permission, and runs ten device
 tests. Those exercise native loading, exact simulated file writing, invalid
 inputs, duplicate Start, rotation, background notification Stop and retries for
-an absent virtual sensor. Physical Bluetooth recording is not exercised.
+an absent address, interrupted-session visibility and unclosed-writer protection.
+Physical Bluetooth recording is exercised separately on the actual phone.
 
 Publication happens only after every architecture passes. The served APK is a
 regular file, not a symlink to mutable build output. A failed or untested build
 cannot silently replace it. Qualification evidence includes the exact APK hash.
+
+If the emulator checks completed before physical phone testing, publish the
+unchanged candidate afterward without repeating those checks:
+
+```bash
+.venv/bin/python brainflow_driver/qualify_android.py \
+  --publish-qualified artifacts/android-qualification-UNIQUE \
+  --no-backup --publish artifacts/apk-download/movesense.apk
+```
+
+Publication rechecks the candidate and both architecture test-log hashes against
+the passing report. A rebuild, incomplete report or changed evidence is rejected.

@@ -12,7 +12,7 @@ import org.junit.*;
 import org.junit.runner.RunWith;
 import static org.junit.Assert.*;
 
-/** Real activity/service flow, deliberately targeting an absent virtual sensor. */
+/** Real activity/service flow, deliberately targeting a nonexistent address. */
 @RunWith(AndroidJUnit4.class)
 public class AppFlowTest {
     private final Instrumentation instrumentation=InstrumentationRegistry.getInstrumentation();

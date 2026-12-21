@@ -1,7 +1,7 @@
 """Test the exact APK on an emulator in every packaged ABI before publishing it.
 
 Run only when emulator installation, permission changes and app tests are authorized.
-The recorder targets an absent virtual sensor; no physical sensor is used.
+App-flow tests target a nonexistent address; no peripheral is emulated.
 """
 import argparse
 import hashlib
@@ -23,13 +23,44 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def publish(apk: Path, report: dict, destination: Path, backup: bool) -> None:
+    abis=report["native_package"]["abis"]
+    if not report["passed"] or sha(apk)!=report["apk_sha256"] or set(report["results"])!=set(abis):
+        raise RuntimeError("APK does not match a complete passing qualification")
+    for abi in abis:
+        result=report["results"][abi]
+        log=apk.parent/abi/"instrumentation.txt"
+        if not result["passed"] or sha(log)!=result["instrumentation_sha256"]:
+            raise RuntimeError(f"Missing or changed qualification evidence for {abi}")
+    destination=destination.absolute()
+    if destination.is_symlink():
+        raise RuntimeError("Download must be a regular APK file, not a symlink")
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    if destination.exists() and backup:shutil.copy2(destination,apk.parent/"previous-download.apk")
+    staged=destination.with_suffix(".apk.partial")
+    shutil.copy2(apk,staged)
+    if sha(staged)!=report["apk_sha256"]:raise RuntimeError("APK changed while staging download")
+    staged.replace(destination)
+    report["published"]=str(destination)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--emulator", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--emulator")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--publish-qualified", type=Path, help="Publish an unchanged completed qualification without rerunning tests")
     parser.add_argument("--publish", type=Path)
     parser.add_argument("--no-backup", action="store_true", help="User-authorized testing without backing up existing packages or data")
     args = parser.parse_args()
+    if args.publish_qualified:
+        if not args.publish:parser.error("--publish-qualified requires --publish")
+        output=args.publish_qualified.resolve()
+        report=json.loads((output/"qualification.json").read_text())
+        publish(output/"candidate.apk",report,args.publish,not args.no_backup)
+        (output/"qualification.json").write_text(json.dumps(report,indent=2)+"\n")
+        print(f"Published previously qualified APK: {report['apk_sha256']}")
+        return
+    if not args.emulator or not args.output:parser.error("--emulator and --output are required for testing")
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=False)
     adb = [str(root / ".android-build/sdk/platform-tools/adb"), "-s", args.emulator]
@@ -82,7 +113,7 @@ def main() -> None:
         (folder / "screen.png").write_bytes(command("exec-out", "screencap", "-p"))
         (folder / "plan.json").write_text(json.dumps({"changes": ["Install candidate APK and test APK in selected ABI",
             "Stop only the test recorder before installation", "Exercise denied then granted Bluetooth permissions",
-            "Run native and real activity/service tests against absent virtual sensor"]}, indent=2))
+            "Run native and real activity/service tests against a nonexistent address"]}, indent=2))
 
     def hierarchy(file):
         remote = f"/data/local/tmp/ecg-qualification-{time.monotonic_ns()}.xml"
@@ -146,15 +177,7 @@ def main() -> None:
             raise RuntimeError("Candidate changed during qualification")
         report["passed"] = True
         if args.publish:
-            destination = args.publish.absolute()
-            if destination.is_symlink():
-                raise RuntimeError("Download must be a regular APK file, not a symlink")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists() and not args.no_backup:
-                shutil.copy2(destination, output / "previous-download.apk")
-            staged = destination.with_suffix(".apk.partial")
-            shutil.copy2(apk, staged); staged.replace(destination)
-            report["published"] = str(destination)
+            publish(apk,report,args.publish,not args.no_backup)
     except Exception as failure:
         report["error"] = str(failure)
         raise
