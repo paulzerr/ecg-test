@@ -308,4 +308,29 @@ public class PhysicalRecordingTest {
         healthy(session,3_000);stop(session);
     }
 
+    @Test public void iEnduranceTargetProfileScreenOff()throws Exception {
+        String argument=InstrumentationRegistry.getArguments().getString("endurance_seconds");
+        Assume.assumeTrue("Endurance requires explicit endurance_seconds",argument!=null);
+        long seconds=Long.parseLong(argument);
+        assertTrue("Endurance duration must be 1..604800 seconds",seconds>0&&seconds<=604800);
+        bluetooth(true);RecordingSession session=start();
+        ui(()->activity.moveTaskToBack(true));shell("input keyevent KEYCODE_SLEEP");
+        long deadline=System.nanoTime()+seconds*1_000_000_000L;
+        // QA telemetry once a minute, never individual samples. The production
+        // recorder has no extra deadline or monitoring added by this test.
+        while(System.nanoTime()<deadline) {
+            assertFalse(session.error,session.finished);
+            System.out.println("QA_ENDURANCE elapsed_seconds="+(seconds-(deadline-System.nanoTime())/1_000_000_000L)
+                +" state="+session.state+" heap_bytes="+(Runtime.getRuntime().totalMemory()-Runtime.getRuntime().freeMemory())
+                +" battery_percent="+context.getSystemService(android.os.BatteryManager.class).getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                +" thermal_status="+context.getSystemService(android.os.PowerManager.class).getCurrentThermalStatus());
+            Thread.sleep(Math.min(60_000,Math.max(1,(deadline-System.nanoTime())/1_000_000L)));
+        }
+        shell("input keyevent KEYCODE_WAKEUP");
+        activity=(MainActivity)instrumentation.startActivitySync(new Intent(context,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        waitFor(()->resumed()!=null,5_000);activity=resumed();
+        waitFor(()->session.state.equals("recording")||session.finished,65_000);
+        assertFalse(session.error,session.finished);stop(session);
+    }
+
 }

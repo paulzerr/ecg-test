@@ -81,6 +81,12 @@ def main():
         'jna':{'version':'5.10.0','aar_sha256':JNA_SHA256},
         'driver_files':{str(f.relative_to(headers)):hashlib.sha256(f.read_bytes()).hexdigest()
             for f in [*headers.glob('*.h'),*headers.joinpath('third_party').iterdir()]},
+        'build_scripts':{name:hashlib.sha256((headers/name).read_bytes()).hexdigest()
+            for name in ('build.py','build_android.py','android_ble_patches.py')},
+        'android_files':{str(f.relative_to(root/'android')):hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in [*(root/'android/app/src').rglob('*'),root/'android/app/build.gradle.kts',
+                root/'android/build.gradle.kts',root/'android/settings.gradle.kts',root/'android/gradle.properties',
+                root/'android/gradle/wrapper/gradle-wrapper.properties',root/'android/gradle/wrapper/gradle-wrapper.jar'] if f.is_file()},
         'qualification':'Android build; physical phone qualification separate'}
     (assets/'driver-build.json').write_text(json.dumps(manifest,indent=2)+'\n')
     print(f'Built {aar}')

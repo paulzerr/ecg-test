@@ -1,0 +1,133 @@
+name: Recorder QA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: Run the real-phone suite (includes Bluetooth off/on)
+        type: boolean
+        default: false
+      emulator:
+        description: Attached emulator with every packaged ABI (hardware job only)
+        type: string
+        default: emulator-5560
+      phone:
+        description: ADB phone serial (hardware job only)
+        type: string
+        required: false
+      sensor:
+        description: Movesense serial (hardware job only)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+# Do not cancel a real recording when another commit arrives.
+concurrency:
+  group: recorder-qa-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  software:
+    name: Software, native driver and Android build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ pkg-config libdbus-1-dev maven
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;25.1.8937393'
+      - name: Install the pinned Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e '.[brainflow]'
+      - name: Run the local QA entry point
+        run: |
+          .venv/bin/python brainflow_driver/qa.py upgrade \
+            --scope software --sdk-root "$ANDROID_HOME" \
+            --output artifacts/qa-ci
+      - name: Publish software QA evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: software-qa-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/qa-ci/report.json
+            artifacts/qa-ci/summary.md
+            artifacts/qa-ci/**/*.log
+            android/app/build/reports/tests/testDebugUnitTest/
+            android/app/build/reports/lint-results-debug.html
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Add the result to the run summary
+        if: always()
+        run: |
+          if [ -f artifacts/qa-ci/summary.md ]; then
+            cat artifacts/qa-ci/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  hardware:
+    name: Installed app and real Movesense
+    needs: software
+    # Never execute pull-request code on a machine attached to the user's phone.
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.hardware &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, x64, ecg-hardware]
+    timeout-minutes: 90
+    env:
+      QA_EMULATOR: ${{ inputs.emulator }}
+      QA_PHONE: ${{ inputs.phone }}
+      QA_SENSOR: ${{ inputs.sensor }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the prepared hardware runner
+        run: |
+          test -n "$QA_EMULATOR" && test -n "$QA_PHONE" && test -n "$QA_SENSOR"
+          test -n "$ANDROID_HOME" && test -d "$ANDROID_HOME"
+          test -n "$JAVA_HOME" && test -x "$JAVA_HOME/bin/java"
+          command -v python3
+          command -v mvn
+          command -v cmake
+          mkdir -p .android-build
+          if [ ! -e .android-build/sdk ]; then
+            ln -s "$ANDROID_HOME" .android-build/sdk
+          fi
+      - name: Install Python dependencies in this checkout
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -e '.[brainflow]'
+      - name: Run the full local upgrade suite
+        run: |
+          .venv/bin/python brainflow_driver/qa.py upgrade \
+            --sdk-root "$ANDROID_HOME" --emulator "$QA_EMULATOR" \
+            --phone "$QA_PHONE" --sensor "$QA_SENSOR" --allow-disruptive \
+            --output "artifacts/qa-hardware-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Add the result to the run summary
+        if: always()
+        run: |
+          summary="artifacts/qa-hardware-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/summary.md"
+          if [ -f "$summary" ]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # Raw ECG, motion and diagnostic files stay on the hardware runner.
+      # Its report/summary names their local evidence paths for investigation.

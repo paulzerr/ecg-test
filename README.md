@@ -81,6 +81,9 @@ python -m ecg_recorder diagnostics --synthetic --seconds 10 --output diagnostics
 python -m unittest discover -s tests -v
 ```
 
+See [repeatable local and GitHub QA](docs/QA_CI.md) for software, emulator and
+real-device upgrade qualification.
+
 Physical commands operate the named sensor:
 
 ```bash

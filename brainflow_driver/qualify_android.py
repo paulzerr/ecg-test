@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 from check_android_package import check_package
 from android_folder_picker import select_folder
+from qa import instrumentation_result
 
 PACKAGE = "org.ecghome.recorder.test"
 TEST_PACKAGE = PACKAGE + ".test"
@@ -48,6 +49,9 @@ def publish(apk: Path, report: dict, destination: Path, backup: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emulator")
+    parser.add_argument("--apk", type=Path, help="Exact candidate to qualify; defaults to the current build output")
+    parser.add_argument("--test-apk", type=Path, help="Matching instrumentation APK")
+    parser.add_argument("--sdk-root", type=Path, help="Android SDK; defaults to the project SDK")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--publish-qualified", type=Path, help="Publish an unchanged completed qualification without rerunning tests")
     parser.add_argument("--publish", type=Path)
@@ -64,7 +68,7 @@ def main() -> None:
     if not args.emulator or not args.output:parser.error("--emulator and --output are required for testing")
     root = Path(__file__).resolve().parents[1]
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=False)
-    adb = [str(root / ".android-build/sdk/platform-tools/adb"), "-s", args.emulator]
+    adb = [str((args.sdk_root or root / ".android-build/sdk") / "platform-tools/adb"), "-s", args.emulator]
 
     def command(*arguments, check=True, timeout=30):
         result = subprocess.run([*adb, *arguments], capture_output=True, timeout=timeout)
@@ -81,8 +85,8 @@ def main() -> None:
     else:
         raise RuntimeError("Test emulator did not finish booting")
     apk = output / "candidate.apk"; test_apk = output / "instrumentation.apk"
-    shutil.copy2(root / "android/app/build/outputs/apk/debug/app-debug.apk", apk)
-    shutil.copy2(root / "android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk", test_apk)
+    shutil.copy2(args.apk or root / "android/app/build/outputs/apk/debug/app-debug.apk", apk)
+    shutil.copy2(args.test_apk or root / "android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk", test_apk)
     contents = check_package(apk)
     supported = command("shell", "getprop", "ro.product.cpu.abilist").decode().strip().split(",")
     if not set(contents["abis"]).issubset(supported):
@@ -165,13 +169,14 @@ def main() -> None:
                 command("shell", "pm", "grant", PACKAGE, "android.permission." + permission)
             if int(command("shell", "getprop", "ro.build.version.sdk")) >= 33:
                 command("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
-            log = command("shell", "am", "instrument", "-w", "-e", "expected_abi", abi,
+            log = command("shell", "am", "instrument", "-w", "-r", "-e", "expected_abi", abi,
                           "-e", "class", "org.ecghome.recorder.StorageTest,org.ecghome.recorder.NativeBoardTest,org.ecghome.recorder.AppFlowTest",
                           TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
             (case / "instrumentation.txt").write_bytes(log)
             text = log.decode(errors="replace")
+            completed=instrumentation_result(text)
             summary=re.search(r"OK \((\d+) tests?\)",text)
-            if summary is None or int(summary[1])<17 or "FAILURES!!!" in text:
+            if summary is None or completed['tests']<17 or "FAILURES!!!" in text:
                 raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
             report["results"][abi] = {"permission_denial": "PASS", "device_tests": int(summary[1]),
                 "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}

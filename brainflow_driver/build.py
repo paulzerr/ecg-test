@@ -291,6 +291,8 @@ set(DBus1_FOUND ${PC_DBUS_FOUND})
         "driver_sha256": hashlib.sha256(header.read_bytes()).hexdigest(),
         "driver_files": {str(file.relative_to(header.parent)): hashlib.sha256(file.read_bytes()).hexdigest()
                          for file in [*headers, *third_party.iterdir()]},
+        "build_scripts": {name: hashlib.sha256((header.parent / name).read_bytes()).hexdigest()
+                          for name in ("build.py", "android_ble_patches.py")},
         "board_ids": {"movesense": 1001, "polar": 1002, "movesense_native": 1003},
         "library_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
         "simpleble_sha256": hashlib.sha256(ble_destination.read_bytes()).hexdigest(),
