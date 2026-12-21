@@ -13,6 +13,9 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.UUID;
+import java.util.Date;
+import java.util.Locale;
+import java.text.SimpleDateFormat;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -26,14 +29,18 @@ final class RecordingSession {
     volatile File folder;
     volatile boolean writerOpen=false,finished=false;
     private final Context context;
-    private final String sensor;
-    private final int ecgRate,accRate;
-    private final boolean diagnostics;
+    final String sensor;
+    final int ecgRate,accRate;
+    final boolean diagnostics;
     private final ScheduledExecutorService deadlines=Executors.newSingleThreadScheduledExecutor();
     private final Object persistenceLock=new Object();
     private ScheduledFuture<?> deadline;
     private BoardShim board;
-    private JSONObject status;
+    private volatile JSONObject status;
+    volatile boolean deviceConnected=false,hasRecorded=false;
+    private volatile long recordingSince=0,endedAt=0;
+    private volatile String events="";
+    private String previousEvent="";
     private boolean started=false,everRecorded=false;
     private final JSONArray segments=new JSONArray(),attempts=new JSONArray();
     RecordingSession(Context context,String sensor,int ecgRate,int accRate,boolean diagnostics) {
@@ -54,7 +61,7 @@ final class RecordingSession {
         File latest=null;File[] folders=new File(storage,"recordings").listFiles();
         if(folders!=null)for(File candidate:folders)
             if(candidate.isDirectory()&&candidate.getName().endsWith(".brainflow")&&
-                (latest==null||candidate.getName().compareTo(latest.getName())>0))latest=candidate;
+                (latest==null||candidate.lastModified()>latest.lastModified()))latest=candidate;
         return latest;
     }
     static String previousOutcome(File folder) {
@@ -69,6 +76,13 @@ final class RecordingSession {
                 if(!result.isNull("error"))text+="\n"+result.getString("error");
                 if(!result.optBoolean("writer_closed")||!new File(folder,"assessment.json").exists())
                     text+="\nRecording was not fully verified.";
+                text+="\nWRITER     "+(result.optBoolean("writer_closed")?"closed":"not confirmed closed");
+                JSONObject nativeStatus=result.optJSONObject("native");
+                if(nativeStatus!=null)text+="\nIDENTITY   "+nativeStatus.optJSONObject("identity")+
+                    "\nSAMPLES    "+nativeStatus.optJSONArray("samples")+" [ECG, ACC]"+
+                    "\nBATCHES    "+nativeStatus.optJSONArray("batches")+"\nATTEMPTS   "+nativeStatus.optInt("attempt_count");
+                File assessment=new File(folder,"assessment.json");
+                if(assessment.exists())text+="\nVERIFIED   "+new JSONObject(new String(Files.readAllBytes(assessment.toPath()),StandardCharsets.UTF_8)).optString("driver_to_file");
             }
         }catch(IOException|JSONException failure){text="Could not read previous session: "+failure.getMessage();}
         return text+"\n\n"+folder.getAbsolutePath();
@@ -92,8 +106,9 @@ final class RecordingSession {
             File storage=context.getExternalFilesDir(null);
             if(storage==null)throw new IOException("Recording storage is unavailable");
             File root=new File(storage,"recordings");
-            folder=new File(root,System.currentTimeMillis()+"_"+UUID.randomUUID()+".brainflow");
-            if(!folder.mkdirs())throw new IOException("Could not create session folder");
+            if(!root.isDirectory()&&!root.mkdirs())throw new IOException("Could not create recording storage");
+            folder=createFolder(root);
+            event("Session created: "+folder.getName());
             File evidence=new File(folder,"device-before");if(!evidence.mkdir())throw new IOException("Could not create evidence folder");
             JSONObject streams=new JSONObject().put("ecg",stream(ecgRate,"int32le","ADC counts",1));
             if(accRate>0)streams.put("acc",stream(accRate,"float32le","m/s^2",3));
@@ -107,7 +122,7 @@ final class RecordingSession {
                 .put("acquisition","native C++ GSP").put("device_timestamp_anchor","first sample")
                 .put("batch_index","host assigned, not a sensor packet counter")
                 .put("timestamp_channel","host batch receipt UTC; original device anchor retained separately")
-                .put("periodic_fsync",false);
+                .put("periodic_fsync",false).put("local_timezone",java.util.TimeZone.getDefault().getID());
             write("metadata.json",metadata);
             BrainFlowInputParams params=new BrainFlowInputParams();
             if(sensor.contains(":"))params.mac_address=sensor.trim().toUpperCase(java.util.Locale.ROOT);else params.serial_number=sensor.replace("Movesense ","").trim();
@@ -132,6 +147,7 @@ final class RecordingSession {
                 String next=segments.toString()+attempts.toString();
                 if(!next.equals(history)){writeHistory();history=next;}
                 String nativeState=status.getString("state");
+                deviceConnected=(nativeState.equals("recording")||nativeState.equals("starting"))&&status.optJSONObject("identity")!=null&&!status.optJSONObject("identity").optString("serial","").isEmpty();
                 String problem=bluetoothProblem(context);
                 if(nativeState.equals("recording")) {
                     boolean fresh=problem==null&&fresh("ecg",generation)&&(accRate==0||fresh("acc",generation));
@@ -141,10 +157,14 @@ final class RecordingSession {
                     stalledSince=inputFresh && !fresh?(stalledSince==0?now:stalledSince):0;
                     if(stalledSince!=0 && now-stalledSince>10_000_000_000L)throw new IOException("Input continues but files stopped progressing");
                     state=problem!=null?problem:fresh?"recording":"starting";everRecorded|=fresh;
+                    if(fresh&&!hasRecorded){recordingSince=SystemClock.elapsedRealtimeNanos();hasRecorded=true;}
                 }else {
                     state=problem==null?nativeState:problem;
                     if(nativeState.equals("stopped"))throw new IOException("Acquisition stopped unexpectedly");
                 }
+                String change=state+" · attempt "+connectionAttempts+" · segment "+status.optLong("generation")+
+                    (lastConnectionFailure==null?"":" · "+lastConnectionFailure);
+                if(!change.equals(previousEvent)){event(change);previousEvent=change;}
                 Thread.sleep(200);
             }
         }catch(Exception|LinkageError failure){error=failure.toString();}
@@ -197,8 +217,48 @@ final class RecordingSession {
                     write("assessment.json",new JSONObject().put("driver_to_file","FAIL").put("completion","failed")
                         .put("error",error).put("upstream_sample_loss","UNKNOWN"));
                 }}catch(Exception persistenceFailure){android.util.Log.e("Movesense",error,persistenceFailure);}}
-            finished=true;
+            deviceConnected=false;endedAt=SystemClock.elapsedRealtimeNanos();event(state+(error==null?"":" · "+error));finished=true;
         }
+    }
+    static File createFolder(File root)throws IOException {
+        String date=new SimpleDateFormat("yyyyMMdd_HHmmss",Locale.ROOT).format(new Date());
+        for(int i=0;i<1000;i++) {
+            File folder=new File(root,"movesense_hr2_"+date+"_"+String.format(Locale.ROOT,"%03d",ThreadLocalRandom.current().nextInt(1000))+".brainflow");
+            if(folder.mkdir())return folder;
+            if(!folder.exists())throw new IOException("Could not create session folder: "+folder);
+        }
+        throw new IOException("Recording names exhausted for "+date);
+    }
+    String timer() {
+        long seconds=recordingSince==0?0:((endedAt==0?SystemClock.elapsedRealtimeNanos():endedAt)-recordingSince)/1_000_000_000L;
+        return String.format(Locale.ROOT,"%02d:%02d:%02d",seconds/3600,(seconds/60)%60,seconds%60);
+    }
+    private void event(String message) {
+        String line=new SimpleDateFormat("HH:mm:ss",Locale.ROOT).format(new Date())+"  "+message+"\n";
+        String next=events+line;
+        if(next.length()>16000)next=next.substring(next.indexOf('\n',next.length()-16000)+1);
+        events=next;
+    }
+    String details() {
+        StringBuilder text=new StringBuilder();
+        if(folder!=null)text.append("SESSION    ").append(folder.getName()).append("\nPATH       ").append(folder.getAbsolutePath()).append("\n");
+        text.append("WRITER     ").append(writerOpen?"open":finished?"closed":"not open").append("\n");
+        JSONObject snapshot=status;
+        if(snapshot!=null) {
+            JSONObject identity=snapshot.optJSONObject("identity");
+            if(identity!=null)text.append("IDENTITY   ").append(identity.optString("model")).append(" / ").append(identity.optString("serial"))
+                .append("\nFIRMWARE   ").append(identity.optString("app")).append(" ").append(identity.optString("app_version")).append("\n");
+            text.append("TRANSPORT  Bluetooth LE / GSP\nATTEMPTS   ").append(connectionAttempts)
+                .append("\nSEGMENT    ").append(snapshot.optLong("generation")).append("\nSAMPLES    ").append(snapshot.optJSONArray("samples"))
+                .append("  [ECG, ACC]\nBATCHES    ").append(snapshot.optJSONArray("batches"))
+                .append("\nQUEUE      ").append(snapshot.optLong("queued_batches")).append(" batches\n");
+            JSONObject source=snapshot.optJSONObject("source");
+            if(source!=null)text.append("RECEIVED   ").append(source.optJSONObject("received")).append("\nREJECTED   ").append(source.optJSONObject("rejected"))
+                .append("\nTIMING     ").append(source.optJSONObject("timing_warnings")).append(" warnings\n");
+            text.append("LAST RX NS ").append(snapshot.optJSONObject("last_arrival_ns")).append("\n");
+        }
+        if(finished)text.append("RESULT     ").append(error==null?"Closed; counts and file hashes verified":"Failed: "+error).append("\n");
+        return text.append("\nEVENTS\n").append(events).toString();
     }
     private void verify() throws Exception {
         JSONObject source=status.getJSONObject("source"),accepted=source.getJSONObject("accepted"),results=new JSONObject();

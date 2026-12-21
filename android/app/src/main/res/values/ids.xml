@@ -4,8 +4,12 @@
     <item type="id" name="acc_rate" />
     <item type="id" name="diagnostics" />
     <item type="id" name="start" />
-    <item type="id" name="stop" />
     <item type="id" name="status" />
-    <item type="id" name="share_details" />
+    <item type="id" name="settings" />
+    <item type="id" name="settings_panel" />
+    <item type="id" name="apply_settings" />
+    <item type="id" name="status_scroll" />
+    <item type="id" name="details" />
+    <item type="id" name="device_lamp" />
     <item type="id" name="permissions" />
 </resources>

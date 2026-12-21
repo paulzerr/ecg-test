@@ -48,6 +48,7 @@ public class AppFlowTest {
         waitFor(()->session.folder!=null && (!session.state.equals("starting") || session.finished),5_000);
         assertFalse("Start failed: "+session.error,session.finished);
         assertNull(session.error);
+        Thread.sleep(600);ui(()->{assertFalse(activity.findViewById(R.id.start).isEnabled());assertEquals("Starting recording",((Button)activity.findViewById(R.id.start)).getText().toString());});
         return session;
     }
     private void assertServiceClosed(RecordingSession session)throws Exception {
@@ -80,7 +81,7 @@ public class AppFlowTest {
         activity=resumed();
         ui(()->assertEquals("00:11:22:33:44:55",((EditText)activity.findViewById(R.id.sensor)).getText().toString()));
         assertSame(session,RecordingService.session);
-        ui(()->activity.findViewById(R.id.stop).performClick());
+        ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("stop")));
         assertServiceClosed(session);
     }
     @Test public void backgroundRecordingCanStopFromNotification()throws Exception {
@@ -111,10 +112,10 @@ public class AppFlowTest {
         assertEquals("Selected Movesense not found",session.lastConnectionFailure);
         waitFor(()->{
             AtomicReference<String> text=new AtomicReference<>();
-            ui(()->text.set(((TextView)activity.findViewById(R.id.status)).getText().toString()));
+            ui(()->text.set(((TextView)activity.findViewById(R.id.details)).getText().toString()));
             return text.get().contains("Selected Movesense not found");
         },3_000);
-        ui(()->activity.findViewById(R.id.stop).performClick());
+        ui(()->activity.startService(new Intent(activity,RecordingService.class).setAction("stop")));
         assertServiceClosed(session);
         assertFalse(session.error,session.error.contains("counters disagree"));
         assertTrue(session.error,session.error.contains("Last connection failure: Selected Movesense not found"));
@@ -126,28 +127,13 @@ public class AppFlowTest {
         assertTrue(completion.getBoolean("writer_closed"));
         assertEquals(0,completion.getJSONObject("received").getLong("ecg"));
         assertEquals("NO_DATA",assessment.getString("driver_to_file"));
-        // Details remain available after the in-memory session is gone. Capture
-        // the chooser intent rather than sending anything to another app.
-        RecordingService.session=null;
-        AtomicReference<String> shared=new AtomicReference<>();
-        Instrumentation.ActivityMonitor monitor=new Instrumentation.ActivityMonitor(){
-            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
-                if(Intent.ACTION_CHOOSER.equals(intent.getAction())) {
-                    Intent payload=intent.getParcelableExtra(Intent.EXTRA_INTENT);
-                    shared.set(payload.getStringExtra(Intent.EXTRA_TEXT));
-                    return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED,null);
-                }
-                return null;
-            }
-        };
-        instrumentation.addMonitor(monitor);
-        try {
-            ui(()->activity.findViewById(R.id.share_details).performClick());
-            assertNotNull("Share button did not create session details",shared.get());
-            assertTrue(shared.get(),shared.get().contains(session.folder.getName()));
-            assertTrue(shared.get(),shared.get().contains("Selected Movesense not found"));
-            assertTrue(shared.get(),shared.get().contains("NO_DATA"));
-        }finally{instrumentation.removeMonitor(monitor);}
+        Thread.sleep(1200);
+        ui(()->{
+            String text=((TextView)activity.findViewById(R.id.details)).getText().toString();
+            assertTrue(text,text.contains(session.folder.getName()));
+            assertTrue(text,text.contains("Selected Movesense not found"));
+            assertNotNull(activity.findViewById(R.id.status_scroll));
+        });
     }
     @Test public void validationErrorSurvivesRefreshAndRotation()throws Exception {
         ui(()->{((EditText)activity.findViewById(R.id.ecg_rate)).setText("0");activity.findViewById(R.id.start).performClick();});
@@ -166,7 +152,7 @@ public class AppFlowTest {
             waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
             Thread.sleep(1200);
             ui(()->{
-                String text=((TextView)activity.findViewById(R.id.status)).getText().toString();
+                String text=((TextView)activity.findViewById(R.id.details)).getText().toString();
                 assertTrue(text,text.contains("Previous recording was interrupted"));assertTrue(text,text.contains(folder.getName()));
             });
         }finally{RecordingService.session=previous;assertTrue(folder.delete());}
@@ -179,6 +165,19 @@ public class AppFlowTest {
             RecordingService.session=unclosed;Thread.sleep(1200);
             ui(()->assertFalse(activity.findViewById(R.id.start).isEnabled()));
         }finally{RecordingService.session=previous;}
+    }
+    @Test public void settingsAreCollapsedAndApplyPersists()throws Exception {
+        ui(()->{
+            assertEquals(android.view.View.GONE,activity.findViewById(R.id.settings_panel).getVisibility());
+            activity.findViewById(R.id.settings).performClick();
+            assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.settings_panel).getVisibility());
+            ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(true);
+            activity.findViewById(R.id.apply_settings).performClick();
+            assertEquals(android.view.View.GONE,activity.findViewById(R.id.settings_panel).getVisibility());
+        });
+        ui(()->activity.recreate());waitFor(()->resumed()!=null&&resumed()!=activity,5000);activity=resumed();
+        ui(()->{assertTrue(((CheckBox)activity.findViewById(R.id.diagnostics)).isChecked());
+            ((CheckBox)activity.findViewById(R.id.diagnostics)).setChecked(false);activity.findViewById(R.id.apply_settings).performClick();});
     }
 
 }

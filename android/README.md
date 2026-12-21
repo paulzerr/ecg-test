@@ -41,7 +41,14 @@ original Apache 2.0 license notices.
 ## Record
 
 Install the APK on a physical Android 12+ phone. Close other sensor apps, grant
-Bluetooth permissions, enter the serial/address and requested rates, then Start.
+Bluetooth permissions, open **Settings**, enter the serial/address and requested
+rates, then Apply and Start. Diagnostics is in Settings. The lamp indicates a recent
+matching advertisement while idle, or an active device connection during acquisition.
+The main button is disabled while starting, then becomes Stop after recording begins.
+The notification Stop action also cancels startup/retries. The timer begins with
+fresh committed output and includes any later reconnect downtime. A scrollable
+terminal panel shows Bluetooth/device information, aggregate counters, connection
+events, verification and the recording path. It contains no individual samples.
 ACC 0 disables acceleration. Unsupported settings fail explicitly. Diagnostics
 adds a separate bounded raw-packet log; normal recording uses the same measurement
 path without this log.
@@ -69,11 +76,12 @@ are the recordings themselves. Metadata includes process identity, readable host
 boot identity (null when Android denies it), requested rates and the driver build.
 Original settings and subscription plans are saved before acquisition. Connection
 attempts and recording segments are retained. Sensor boot identity remains unknown.
-**Share session details** opens Android's share chooser with saved metadata,
-connection attempts and completion/assessment JSON, without measurement values.
-After reopening or updating the app it uses the most recent saved session when
-there is no current session. This lets a phone failure be inspected without
-accessing Android's restricted app-data directory or making a new recording.
+Names use `movesense_hr2_yyyyMMdd_HHmmss_NNN.brainflow` (local phone time;
+three random digits, collision checked). This suffix is our session-directory
+convention, not a proprietary BrainFlow file type. `ecg.tsv` and `acc.tsv` are
+plain tab-separated text; retain their metadata to interpret columns and clocks.
+The terminal replaces the old share-details action. Reopening shows the most
+recent saved outcome and its path.
 
 Stop fences input, closes the native writer and then checks exact values,
 original timestamps, sequences and independent counts/hashes. Files are synced
@@ -122,8 +130,13 @@ These opt-in tests operate the phone radio and actual app. They reproduce native
 initialization while Bluetooth is off, enable without process restart, record
 ECG512 + ACC104 for 60 seconds including 45 seconds with the screen off, Stop
 from the notification, reconnect twice after radio power loss, record ECG alone
-with diagnostics, then start a separate normal recording. Every resulting file
+with diagnostics, then start a separate normal recording. They also check idle
+device discovery, settings, the changing button, timer, scrollable terminal and
+three-digit filename suffix. Every resulting file
 is checked against the driver's independent counts and original-byte hash.
+They inject a real Start tap: `performClick()` and waking an already-awake phone
+do not reset the screen timeout, which can pause the UI during an assertion.
+UI assertions wait for the displayed state. No display-timeout setting is changed.
 They leave Bluetooth on; restore the desired phone power state after testing.
 Keep test logs, final APK hash, recordings and independent post-recording checks
 together. Run the exact final APK after production code changes.
@@ -142,7 +155,7 @@ With an authorized test emulator running and the APK/test APK built:
 The emulator must support every ABI declared by the APK; the current Google APIs
 x86-64 image also supports ARM64 native translation. Unless `--no-backup` was
 explicitly requested, the script snapshots installed packages/data first. It installs a pinned APK in
-each architecture, checks denial of Bluetooth permission, and runs ten device
+each architecture, checks denial of Bluetooth permission, and runs eleven device
 tests. Those exercise native loading, exact simulated file writing, invalid
 inputs, duplicate Start, rotation, background notification Stop and retries for
 an absent address, interrupted-session visibility and unclosed-writer protection.

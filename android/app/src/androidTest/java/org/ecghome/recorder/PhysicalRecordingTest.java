@@ -71,11 +71,24 @@ public class PhysicalRecordingTest {
         shell("input keyevent KEYCODE_WAKEUP");shell("wm dismiss-keyguard");
         waitFor(()->{AtomicReference<Boolean> enabled=new AtomicReference<>();ui(()->enabled.set(activity.findViewById(R.id.start).isEnabled()));return enabled.get();},5000);
         RecordingSession previous=RecordingService.session;
-        ui(()->activity.findViewById(R.id.start).performClick());
+        // A real tap resets Android's user-activity timer; performClick() does not.
+        AtomicReference<int[]> tap=new AtomicReference<>();
+        ui(()->{android.view.View button=activity.findViewById(R.id.start);int[] point=new int[2];button.getLocationOnScreen(point);
+            point[0]+=button.getWidth()/2;point[1]+=button.getHeight()/2;tap.set(point);});
+        shell("input tap "+tap.get()[0]+" "+tap.get()[1]);
         waitFor(()->RecordingService.session!=null&&RecordingService.session!=previous,5_000);
         RecordingSession session=RecordingService.session;
         waitFor(()->session.state.equals("recording")||session.finished,65_000);
         assertFalse("Start failed: "+session.error+"; "+session.lastConnectionFailure,session.finished);
+        waitFor(()->{AtomicReference<Boolean> ready=new AtomicReference<>();ui(()->ready.set(
+            "Stop".contentEquals(((Button)activity.findViewById(R.id.start)).getText())&&activity.findViewById(R.id.start).isEnabled()));return ready.get();},5000);
+        ui(()->{
+            assertEquals("Stop",((Button)activity.findViewById(R.id.start)).getText().toString());
+            assertTrue(activity.findViewById(R.id.start).isEnabled());
+            assertEquals("Device found",activity.findViewById(R.id.device_lamp).getContentDescription());
+            assertTrue(((TextView)activity.findViewById(R.id.details)).getText().toString().contains(session.folder.getName()));
+        });
+        assertTrue(session.folder.getName(),session.folder.getName().matches("movesense_hr2_[0-9]{8}_[0-9]{6}_[0-9]{3}\\.brainflow"));
         return session;
     }
     private void healthy(RecordingSession session,long milliseconds)throws Exception {
@@ -83,9 +96,10 @@ public class PhysicalRecordingTest {
         while(System.nanoTime()<end){assertFalse(session.error,session.finished);assertEquals("recording",session.state);Thread.sleep(200);}
     }
     private JSONObject stop(RecordingSession session)throws Exception {
-        ui(()->activity.findViewById(R.id.stop).performClick());
+        ui(()->activity.findViewById(R.id.start).performClick());
         waitFor(()->session.finished,40_000);
         assertEquals(session.error,"stopped",session.state);assertFalse(session.writerOpen);
+        waitFor(()->{AtomicReference<Boolean> ready=new AtomicReference<>();ui(()->ready.set("Start recording".contentEquals(((Button)activity.findViewById(R.id.start)).getText())));return ready.get();},5000);
         JSONObject assessment=read(new File(session.folder,"assessment.json"));
         assertEquals(assessment.toString(),"PASS",assessment.getString("driver_to_file"));
         assertTrue(assessment.toString(),assessment.getJSONObject("streams").getJSONObject("ecg").getLong("samples")>0);
@@ -151,5 +165,20 @@ public class PhysicalRecordingTest {
         });
         RecordingSession second=start();Thread.sleep(10_000);stop(second);
         assertNotEquals(first.folder,second.folder);assertFalse(new File(second.folder,"debug.jsonl").exists());
+    }    @Test public void dIdleDiscoveryThenShortRecording()throws Exception {
+        bluetooth(true);
+        waitFor(()->{AtomicReference<Boolean> found=new AtomicReference<>();ui(()->found.set("Device found".equals(activity.findViewById(R.id.device_lamp).getContentDescription())));return found.get();},30_000);
+        ui(()->{activity.findViewById(R.id.settings).performClick();assertEquals(android.view.View.VISIBLE,activity.findViewById(R.id.settings_panel).getVisibility());activity.findViewById(R.id.apply_settings).performClick();});
+        RecordingSession session=start();healthy(session,10_000);
+        ui(()->{
+            assertFalse(((TextView)activity.findViewById(R.id.status)).getText().toString().contains("00:00:00"));
+            ScrollView console=activity.findViewById(R.id.status_scroll);console.fullScroll(android.view.View.FOCUS_DOWN);
+        });
+        Thread.sleep(500);ui(()->{
+            ScrollView console=activity.findViewById(R.id.status_scroll);
+            if(console.getChildAt(0).getHeight()>console.getHeight())assertTrue(console.getScrollY()>0);
+        });
+        stop(session);
     }
+
 }

@@ -156,7 +156,7 @@ def main() -> None:
                 tap(deny)
             # A prior permanent denial returns directly to the same app message.
             ui = hierarchy(case / "permission-denied.xml")
-            if not any(n.get("text") == "Bluetooth permission required" for n in ui.iter("node")):
+            if not any(n.get("text", "").startswith("Bluetooth permission required") for n in ui.iter("node")):
                 raise RuntimeError("Permission denial did not produce the expected app message")
             (case / "permission-denied.png").write_bytes(command("exec-out", "screencap", "-p"))
             for permission in ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT"):
@@ -168,11 +168,11 @@ def main() -> None:
                           TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
             (case / "instrumentation.txt").write_bytes(log)
             text = log.decode(errors="replace")
-            if "OK (10 tests)" not in text or "FAILURES!!!" in text:
+            if "OK (11 tests)" not in text or "FAILURES!!!" in text:
                 raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
-            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 10,
+            report["results"][abi] = {"permission_denial": "PASS", "device_tests": 11,
                 "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}
-            print(f"{abi}: permission-denial flow and all 10 installed-app tests passed", flush=True)
+            print(f"{abi}: permission-denial flow and all 11 installed-app tests passed", flush=True)
         if sha(apk) != report["apk_sha256"]:
             raise RuntimeError("Candidate changed during qualification")
         report["passed"] = True
