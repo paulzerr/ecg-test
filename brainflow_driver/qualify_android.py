@@ -1,7 +1,8 @@
 """Test the exact APK on an emulator in every packaged ABI before publishing it.
 
 Run only when emulator installation, permission changes and app tests are authorized.
-App-flow tests target a nonexistent address; no peripheral is emulated.
+App-flow connection tests target a nonexistent address. Fault tests inject
+synthetic transport events inside the app; no Bluetooth peripheral is emulated.
 """
 import argparse
 import hashlib
@@ -10,8 +11,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import tarfile
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 
 from check_android_package import check_package
 from android_folder_picker import select_folder
@@ -34,6 +38,13 @@ def publish(apk: Path, report: dict, destination: Path, backup: bool) -> None:
         log=apk.parent/abi/"instrumentation.txt"
         if not result["passed"] or sha(log)!=result["instrumentation_sha256"]:
             raise RuntimeError(f"Missing or changed qualification evidence for {abi}")
+        if report.get("fault_checks_required"):
+            faults=apk.parent/abi/"fault-checks.json"
+            if not faults.is_file() or sha(faults)!=result.get("fault_checks_sha256"):
+                raise RuntimeError(f"Missing or changed Android fault evidence for {abi}")
+            archive=apk.parent/abi/"fault-evidence.tar"
+            if not archive.is_file() or sha(archive)!=result.get("fault_archive_sha256"):
+                raise RuntimeError(f"Missing or changed Android fault archive for {abi}")
     destination=destination.absolute()
     if destination.is_symlink():
         raise RuntimeError("Download must be a regular APK file, not a symlink")
@@ -70,8 +81,9 @@ def main() -> None:
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=False)
     adb = [str((args.sdk_root or root / ".android-build/sdk") / "platform-tools/adb"), "-s", args.emulator]
 
-    def command(*arguments, check=True, timeout=30):
+    def command(*arguments, check=True, timeout=30, evidence=None):
         result = subprocess.run([*adb, *arguments], capture_output=True, timeout=timeout)
+        if evidence is not None:evidence.write_bytes(result.stdout+result.stderr)
         if check and result.returncode:
             raise RuntimeError(result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace"))
         return result.stdout
@@ -92,7 +104,25 @@ def main() -> None:
     if not set(contents["abis"]).issubset(supported):
         raise RuntimeError(f"Emulator supports {supported}; package requires {contents['abis']}")
     report = {"apk_sha256": sha(apk), "test_apk_sha256": sha(test_apk), "native_package": contents,
-              "emulator": args.emulator, "results": {}, "passed": False, "physical_sensor_commands": False}
+              "emulator": args.emulator, "results": {}, "passed": False,
+              "contract_version":2,"fault_checks_required":True,"physical_sensor_commands": False}
+    required_classes=("StorageTest", "NativeBoardTest", "AppFlowTest", "AndroidFaultTest")
+    with zipfile.ZipFile(apk) as archive:
+        manifest=json.loads(archive.read("assets/driver-build.json"))
+    with zipfile.ZipFile(test_apk) as archive:
+        if json.loads(archive.read("assets/driver-build.json"))!=manifest:
+            raise RuntimeError("App and instrumentation came from different source builds")
+    inventory=manifest.get('installed_tests',{})
+    if set(inventory)!=set(required_classes):
+        raise RuntimeError("APK lacks the complete installed-test inventory; rebuild it")
+    expected_tests=[]
+    for name in required_classes:
+        tests=inventory[name]
+        if not tests:raise RuntimeError(f"No declared installed tests for {name}")
+        expected_tests.extend(tests)
+    if len(set(expected_tests))!=len(expected_tests):
+        raise RuntimeError("Installed test method names must be distinct across classes")
+    report['expected_tests']=expected_tests
 
     def snapshot(folder):
         folder.mkdir(parents=True)
@@ -169,17 +199,63 @@ def main() -> None:
                 command("shell", "pm", "grant", PACKAGE, "android.permission." + permission)
             if int(command("shell", "getprop", "ro.build.version.sdk")) >= 33:
                 command("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
-            log = command("shell", "am", "instrument", "-w", "-r", "-e", "expected_abi", abi,
-                          "-e", "class", "org.ecghome.recorder.StorageTest,org.ecghome.recorder.NativeBoardTest,org.ecghome.recorder.AppFlowTest",
-                          TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=120)
+            # Each ABI must generate its own fresh synthetic evidence. Files from
+            # an earlier instrumentation process cannot satisfy this run.
+            command("shell", "run-as", PACKAGE, "rm", "-rf", "files/qa-faults")
+            try:
+                log = command("shell", "am", "instrument", "-w", "-r", "-e", "expected_abi", abi,
+                              "-e", "class", "org.ecghome.recorder.StorageTest,org.ecghome.recorder.NativeBoardTest,org.ecghome.recorder.AppFlowTest,org.ecghome.recorder.AndroidFaultTest",
+                              TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=900,
+                              evidence=case / "instrumentation.txt")
+            except subprocess.TimeoutExpired as failure:
+                (case / "instrumentation.txt").write_bytes(failure.stdout or b"")
+                command("shell", "am", "force-stop", PACKAGE, check=False)
+                raise
+            finally:
+                archive_path=case / "fault-evidence.tar"
+                original_failure=sys.exc_info()[0] is not None
+                try:
+                    collected=subprocess.run([*adb,"exec-out","run-as",PACKAGE,"tar","-cf","-","files/qa-faults"],
+                                             capture_output=True,timeout=60)
+                    archive_path.write_bytes(collected.stdout)
+                    (case / "fault-collection.stderr").write_bytes(collected.stderr)
+                    if collected.returncode:raise RuntimeError(f"Fault collection failed: {collected.stderr.decode(errors='replace')}")
+                except Exception as failure:
+                    (case / "fault-collection-error.txt").write_text(str(failure))
+                    if not original_failure:raise
             (case / "instrumentation.txt").write_bytes(log)
             text = log.decode(errors="replace")
-            completed=instrumentation_result(text)
+            completed=instrumentation_result(text,expected_tests)
             summary=re.search(r"OK \((\d+) tests?\)",text)
-            if summary is None or completed['tests']<17 or "FAILURES!!!" in text:
+            if summary is None or completed['tests']<18 or "FAILURES!!!" in text:
                 raise RuntimeError(f"Device tests failed for {abi}:\n{text}")
+            for name in required_classes:
+                if f"INSTRUMENTATION_STATUS: class=org.ecghome.recorder.{name}" not in text:
+                    raise RuntimeError(f"Missing installed-app test class: {name}")
+            evidence=case / "fault-evidence";evidence.mkdir()
+            with tarfile.open(archive_path) as archive:
+                for member in archive:
+                    parts=Path(member.name).parts
+                    if parts[:2]!=("files", "qa-faults") or any(p in ("..", "") for p in parts):
+                        raise RuntimeError("Unexpected fault evidence archive path")
+                    if member.isdir():continue
+                    if not member.isfile():raise RuntimeError("Fault evidence archive contains a non-file")
+                    target=evidence.joinpath(*parts[2:])
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    source=archive.extractfile(member)
+                    if source is None:raise RuntimeError("Unreadable fault evidence file")
+                    with source,target.open("wb") as destination:shutil.copyfileobj(source,destination)
+            fault_log=case / "fault-checks.log"
+            with fault_log.open("wb") as handle:
+                subprocess.run([sys.executable,str(root / "brainflow_driver/qa_android_faults.py"),str(evidence),
+                                "--output",str(case / "fault-checks.json")],stdout=handle,stderr=subprocess.STDOUT,
+                               check=True,timeout=120)
+            faults=json.loads((case / "fault-checks.json").read_text())
+            if not faults.get('passed'):raise RuntimeError(f"Independent Android fault checks failed for {abi}")
             report["results"][abi] = {"permission_denial": "PASS", "device_tests": int(summary[1]),
-                "instrumentation_sha256": sha(case / "instrumentation.txt"), "passed": True}
+                "instrumentation_sha256": sha(case / "instrumentation.txt"),
+                "fault_checks_sha256":sha(case / "fault-checks.json"),
+                "fault_archive_sha256":sha(case / "fault-evidence.tar"),"passed": True}
             print(f"{abi}: permission-denial flow and all {summary[1]} installed-app tests passed", flush=True)
         if sha(apk) != report["apk_sha256"]:
             raise RuntimeError("Candidate changed during qualification")

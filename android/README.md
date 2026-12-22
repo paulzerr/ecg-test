@@ -194,10 +194,20 @@ The emulator must support every ABI declared by the APK; the current Google APIs
 x86-64 image also supports ARM64 native translation. Unless `--no-backup` was
 explicitly requested, the script snapshots installed packages/data first. It installs a pinned APK in
 each architecture, selects the recording folder through Android's picker, checks denial of Bluetooth
-permission, and runs at least seventeen device tests. Those exercise native loading, exact simulated file writing, invalid
-inputs, duplicate Connect, rotation, background notification cancellation and retries for
-an absent address, interrupted-session visibility and unclosed-writer protection.
+permission, and requires every installed test listed in the pinned app/test build
+manifest to complete without skips. The suite includes native loading, exact
+file writing, invalid inputs, duplicate Connect, rotation, background notification
+cancellation, absent-device retries, interrupted-session visibility and
+unclosed-writer protection. Fifteen additional recording scenarios inject
+timestamped synthetic data and faults through the actual activity/service and
+native BrainFlow writer. Their saved TSVs and JSON are independently compared
+against the raw input ledger in both architectures. Test replay code exists only
+in the instrumentation APK; replay files are labelled `SIMULATED`.
 Physical Bluetooth recording is exercised separately on the actual phone.
+
+GitHub Actions runs the software/build and both-architecture emulator suites on
+hosted runners. Download its exact pinned build for the final local phone/sensor
+test. See [the QA runbook](../docs/QA_CI.md) for cases, evidence and limits.
 
 Publication happens only after every architecture passes. The served APK is a
 regular file, not a symlink to mutable build output. A failed or untested build

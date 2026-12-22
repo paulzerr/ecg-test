@@ -410,7 +410,7 @@ class QA:
         self.command("emulator", [sys.executable, str(ROOT / "brainflow_driver/qualify_android.py"),
             "--emulator", self.args.emulator, "--sdk-root", str(self.sdk), "--no-backup",
             "--apk", str(self.output / "candidate.apk"), "--test-apk", str(self.output / "instrumentation.apk"),
-            "--output", str(self.output / "emulator")], 900)
+            "--output", str(self.output / "emulator")], 2400)
         data = json.loads((self.output / "emulator/qualification.json").read_text())
         if not data["passed"] or data["apk_sha256"] != self.report["package"]["apk_sha256"]:
             raise RuntimeError("Emulator candidate/evidence mismatch")

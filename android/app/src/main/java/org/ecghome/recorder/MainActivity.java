@@ -151,6 +151,7 @@ public final class MainActivity extends Activity {
         startService(new Intent(this,RecordingService.class).setAction("record"));
     }
     private void updateDiscovery(boolean active,String problem){
+        if(AcquisitionBoards.injected(this)){stopDiscovery();return;}
         if(active||problem!=null){stopDiscovery();if(problem!=null){lastSeen=0;scanRetryAt=0;lastDiscovery=problem;}return;}
         String target=sensor.getText().toString().trim();if(target.isEmpty())return;
         if(scanner!=null&&!scanTarget.equals(target)){stopDiscovery();lastSeen=0;}

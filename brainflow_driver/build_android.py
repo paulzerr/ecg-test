@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -87,6 +88,9 @@ def main():
             for f in [*(root/'android/app/src').rglob('*'),root/'android/app/build.gradle.kts',
                 root/'android/build.gradle.kts',root/'android/settings.gradle.kts',root/'android/gradle.properties',
                 root/'android/gradle/wrapper/gradle-wrapper.properties',root/'android/gradle/wrapper/gradle-wrapper.jar'] if f.is_file()},
+        'installed_tests':{name:re.findall(r'@Test(?:\([^)]*\))?\s+public\s+void\s+(\w+)\s*\(',
+            (root/f'android/app/src/androidTest/java/org/ecghome/recorder/{name}.java').read_text())
+            for name in ('StorageTest','NativeBoardTest','AppFlowTest','AndroidFaultTest')},
         'qualification':'Android build; physical phone qualification separate'}
     (assets/'driver-build.json').write_text(json.dumps(manifest,indent=2)+'\n')
     print(f'Built {aar}')

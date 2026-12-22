@@ -5,28 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      hardware:
-        description: Run the real-phone suite (includes Bluetooth off/on)
-        type: boolean
-        default: false
-      emulator:
-        description: Attached emulator with every packaged ABI (hardware job only)
-        type: string
-        default: emulator-5560
-      phone:
-        description: ADB phone serial (hardware job only)
-        type: string
-        required: false
-      sensor:
-        description: Movesense serial (hardware job only)
-        type: string
-        required: false
 
 permissions:
   contents: read
 
-# Do not cancel a real recording when another commit arrives.
+# Preserve the first failure and its evidence instead of cancelling older runs.
 concurrency:
   group: recorder-qa-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -47,6 +30,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Restore test-app signing identity for trusted main builds
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          QA_ANDROID_DEBUG_KEYSTORE: ${{ secrets.QA_ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          test -n "$QA_ANDROID_DEBUG_KEYSTORE"
+          mkdir -p "$HOME/.android"
+          umask 077
+          printf '%s' "$QA_ANDROID_DEBUG_KEYSTORE" | base64 --decode > "$HOME/.android/debug.keystore"
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -76,6 +68,16 @@ jobs:
             android/app/build/reports/lint-results-debug.html
           if-no-files-found: warn
           retention-days: 14
+      - name: Preserve the exact app and instrumentation build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: qualified-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/qa-ci/candidate.apk
+            artifacts/qa-ci/instrumentation.apk
+            artifacts/qa-ci/report.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Add the result to the run summary
         if: always()
         run: |
@@ -83,51 +85,77 @@ jobs:
             cat artifacts/qa-ci/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-  hardware:
-    name: Installed app and real Movesense
+  emulator:
+    name: Android API ${{ matrix.api }}, ARM64 and x86_64
     needs: software
-    # Never execute pull-request code on a machine attached to the user's phone.
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.hardware &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: [self-hosted, linux, x64, ecg-hardware]
-    timeout-minutes: 90
-    env:
-      QA_EMULATOR: ${{ inputs.emulator }}
-      QA_PHONE: ${{ inputs.phone }}
-      QA_SENSOR: ${{ inputs.sensor }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [31, 35]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Check the prepared hardware runner
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools'
+      - name: Install the pinned Python dependencies
         run: |
-          test -n "$QA_EMULATOR" && test -n "$QA_PHONE" && test -n "$QA_SENSOR"
-          test -n "$ANDROID_HOME" && test -d "$ANDROID_HOME"
-          test -n "$JAVA_HOME" && test -x "$JAVA_HOME/bin/java"
-          command -v python3
-          command -v mvn
-          command -v cmake
-          mkdir -p .android-build
-          if [ ! -e .android-build/sdk ]; then
-            ln -s "$ANDROID_HOME" .android-build/sdk
-          fi
-      - name: Install Python dependencies in this checkout
-        run: |
-          python3 -m venv .venv
+          python -m venv .venv
           .venv/bin/python -m pip install -e '.[brainflow]'
-      - name: Run the full local upgrade suite
+      - name: Download the exact software-job APKs and source manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qualified-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/qa-ci
+      - name: Enable hardware acceleration
         run: |
-          .venv/bin/python brainflow_driver/qa.py upgrade \
-            --sdk-root "$ANDROID_HOME" --emulator "$QA_EMULATOR" \
-            --phone "$QA_PHONE" --sensor "$QA_SENSOR" --allow-disruptive \
-            --output "artifacts/qa-hardware-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Run the actual app in both packaged architectures
+        uses: ReactiveCircus/android-emulator-runner@c9c93e6ba9c4194322e114c40970d5983d9a07cc # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          emulator-port: 5554
+          emulator-boot-timeout: 600
+          force-avd-creation: true
+          disable-animations: true
+          disk-size: 4G
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: .venv/bin/python brainflow_driver/qa.py case emulator --run artifacts/qa-ci --emulator emulator-5554 --sdk-root "$ANDROID_HOME" --output artifacts/qa-emulator-ci
+      - name: Preserve emulator QA evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: emulator-qa-api${{ matrix.api }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/qa-emulator-ci/report.json
+            artifacts/qa-emulator-ci/summary.md
+            artifacts/qa-emulator-ci/**/*.json
+            artifacts/qa-emulator-ci/**/*.log
+            artifacts/qa-emulator-ci/**/*.txt
+            artifacts/qa-emulator-ci/**/*.xml
+            artifacts/qa-emulator-ci/**/*.png
+            artifacts/qa-emulator-ci/**/*.tar
+            artifacts/qa-emulator-ci/**/*.tsv
+          if-no-files-found: warn
+          retention-days: 14
       - name: Add the result to the run summary
         if: always()
         run: |
-          summary="artifacts/qa-hardware-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/summary.md"
+          summary="artifacts/qa-emulator-ci/summary.md"
           if [ -f "$summary" ]; then
             cat "$summary" >> "$GITHUB_STEP_SUMMARY"
           fi
-      # Raw ECG, motion and diagnostic files stay on the hardware runner.
-      # Its report/summary names their local evidence paths for investigation.
+      # Only synthetic fault data is generated here. Final radio/sensor tests
+      # run locally on the phone using these same pinned APK bytes.

@@ -109,7 +109,7 @@ replace a different user-selected destination.
 | `python` | Current native build | Entire software suite completes without skips/failures | `python.log`, `python-results.json` |
 | `android-build` | JDK, SDK/NDK, Maven | Both native ABIs; JVM tests, lint and APK builds pass | Build logs, `jvm-results/`, lint XML |
 | `package` | App/test APKs or prior run | Required libraries per ABI; matching source manifests and hashes | Pinned APKs, `android-driver-build.json` |
-| `emulator` | Pinned APKs, all-ABI emulator | Permission denial and installed-app assertions complete in each ABI | `emulator/qualification.json`, per-ABI logs |
+| `emulator` | Pinned APKs, all-ABI emulator | Permission denial, installed-app assertions and Android recording fault cases complete in each ABI | `emulator/qualification.json`, per-ABI logs, synthetic files and independent checks |
 | `physical` | Phone, sensor, explicit disruptive opt-in | All eight cases complete; all new files collected | `physical.log`, phone before-state, new-file list, recordings |
 | `verify` | Collected recordings or `--recordings PATH` | Exact inventory; independent counts/hashes/timing; diagnostic packets match | `recording-inventory.json`, `recording-checks.json`, `wire-checks.json`, `recording-summary.json` |
 | `endurance` | Physical inputs plus `--hours N` | One screen-off ECG512/ACC104 capture, independently checked | Physical log and recording evidence |
@@ -138,17 +138,60 @@ verification; individual case reruns retain their narrower scope.
 
 ## Coverage limits
 
-The first coordinator validation is software and all-ABI emulator QA only,
-as requested. No new real-phone or endurance run is claimed for that validation;
-earlier app recordings are not relabelled as a new harness pass.
+The installed suite includes 15 Android recording scenarios (16 captures):
 
-The report names remaining manual or future coverage: real out-of-range movement,
-Android full/slow/revoked storage, a failing Android diagnostics destination,
-process-death recovery (Phase 3), other phone/Android versions and physical
-16 KiB-page hardware, and Android Polar H10 support (Phase 4). Software fault
-injection covers its own contracts and does not substitute for those physical
-cases. Timing results distinguish preserved files from unobservable upstream
-sample loss; there is no independent device sample counter.
+| Injected case | App/file assertion |
+| --- | --- |
+| Normal ECG512 + ACC100 actual / ACC104 requested | Exact waveform bytes, receipt clocks and zero detected gaps |
+| Acquisition disconnect/reconnect events | Same capture, two segments, quantified unobserved interval |
+| Missing batches | One gap per stream; 32 ECG and 16 ACC samples estimated missing |
+| Missing acceleration | Never declares recording; Cancel preserves the ECG prefix |
+| Device clock rollover | Actual large-to-small timestamp crossing; no invented gap |
+| Device clock reset | New segment; file sample indices remain continuous |
+| Host wall-clock step | Original clocks retained across a two-second UTC step |
+| Malformed batch | Native intake rejects it; app reports failure and retains valid prefix |
+| Duplicate batch | Native intake rejects it; saved data contains no duplicate |
+| Delayed/burst delivery | All accepted bytes retained; no invented device-time gap |
+| Optional diagnostic failure status | Measurement continues; omissions remain in the final JSON |
+| Incorrect source totals | App and independent checker reject the 16-sample discrepancy |
+| Corrupted saved file | App and independent checker reject a deliberate one-byte corruption |
+| Rotation/background/notification Stop | One service/capture owner; files finalize correctly |
+| Cancel before samples, then reuse | Empty cancellation followed by a valid capture on the same connection |
+
+`FaultReplayBoard` exists only in the instrumentation APK. It supplies finite
+synthetic ECG and three-axis movement through the real native checked intake
+and BrainFlow writer. Every capture includes a separate input ledger of raw
+words, batch sizes, device anchors, generations and both receipt clocks.
+`qa_android_faults.py` parses the resulting 19-column TSVs and compares them
+with that ledger. Missing scenarios, extra/missing captures, changed clocks,
+lost/duplicated rows and unexplained corruption fail qualification. The one
+intentional corrupt byte is checked explicitly; the rest of that file must still
+match exactly. The app/test APKs also carry the expected installed-test inventory,
+so rerunning a pinned older build does not use a newer checkout's test list.
+
+Android fault tests inject synthetic acquisition events into the actual app's
+connection/session entry point. They exercise its controls, recording service,
+BrainFlow writer, selected destination and final JSON; independent Python checks
+then inspect the resulting files. This adds Android integration coverage to the
+existing Python/native fault suite. It is not a virtual Bluetooth peripheral and
+does not validate the phone radio or sensor firmware.
+The reconnect and diagnostics cases check how the Android recorder responds to
+adapter events/status; they do not execute the real Bluetooth reconnect code or
+force a real native diagnostic sink to fail. Those native paths have separate
+software tests, and their physical behavior remains part of the final phone run.
+
+The emulator's synthetic files are marked as test evidence and can be uploaded
+to GitHub. Real recording files remain local. Reports distinguish recorded
+sample counts and gaps from unobservable upstream sample loss; the physical
+Movesense stream has no independent sample counter.
+
+The final local phone/sensor run remains required for Bluetooth behavior,
+actual sensor timing, physical range loss and Android device-specific behavior.
+Physical storage failures, other phone/Android versions, physical 16 KiB-page
+hardware and overnight reliability need their own real-world checks. Persisted
+process-death recovery (Phase 3) and Android Polar H10 support (Phase 4) remain
+future product features. Earlier app recordings are not relabelled as a new
+physical qualification of a changed build.
 
 ## Reproducible build inputs
 
@@ -177,35 +220,52 @@ prebuilt native library cannot substitute for rebuilding the current source.
 
 ## GitHub Actions
 
-[`.github/workflows/qa.yml`](../.github/workflows/qa.yml) runs software/native/
-Android-build QA on pushes to `main`, pull requests and manual dispatch. The
-hosted job uses Ubuntu 24.04, Python 3.12 and JDK 21. Its action revisions are
-pinned to full commits. Its JSON, summary, logs, JVM report and lint report are
-retained for 14 days, including after failure.
+[`.github/workflows/qa.yml`](../.github/workflows/qa.yml) runs two hosted jobs on
+pushes to `main`, pull requests and manual dispatch:
 
-A green hosted job means software/build QA passed. It does **not** mean that an
-ARM64 APK or a real sensor was qualified. No APK is automatically installed on
-a phone, served as `movesense.apk`, or published as a release by the hosted job.
+1. **Software, native driver and Android build:** Ubuntu 24.04, Python 3.12 and
+   JDK 21 build and test the current source, then pin the app and instrumentation
+   APKs plus the source/hash report in an artifact.
+2. **Android app faults, ARM64 and x86_64:** downloads that exact build without
+   rebuilding it. Separate API 31 and API 35 Google APIs x86_64 emulator jobs use
+   ARM translation to run both packaged architectures. Qualification checks the installed
+   `primaryCpuAbi` and tests native loading in the selected architecture; merely
+   including ARM libraries in the APK does not count as running them.
 
-To run physical qualification from GitHub:
+The emulator case uses `qa.py case emulator --run artifacts/qa-ci`, verifies
+both APK hashes and their matching source manifests, and executes the same
+installed-app/fault suite in each architecture. A missing ARM translation path
+fails qualification; it cannot silently downgrade to x86-only. Fault files are
+collected separately for each architecture and independently checked before
+that architecture can pass.
 
-1. Prepare a dedicated Linux x64 self-hosted runner with the build dependencies
-   above, Android USB access, JDK/SDK environment variables and a running emulator
-   supporting arm64-v8a and x86_64. The ordinary x86 emulator is insufficient.
-2. Register it with the repository and add label **`ecg-hardware`**. Keep the
-   Actions runner current; the Node 24 actions require runner 2.327.1 or later.
-3. Use **Actions → Recorder QA → Run workflow** on the default branch. Enable
-   `hardware` and enter the emulator, phone and sensor serials. This is explicit
-   consent to the disruptive physical suite, so first ensure the phone and
-   sensor are available.
-4. Read the run summary and local evidence paths. Raw recordings and diagnostic
-   traces remain on that runner and are not uploaded as GitHub artifacts.
+Action revisions are pinned to full commits. Reports, logs, screenshots,
+synthetic recordings and the exact APKs are retained for 14 days. Failed runs
+retain their evidence; later successful runs do not overwrite it. ARM execution
+uses binary translation and still needs the final physical ARM phone test.
 
-The hardware job runs only on explicit manual dispatch of the default branch,
-after software QA passes. Pull requests cannot schedule it. Workflow concurrency
-queues later runs rather than cancelling an active physical recording. The
-coordinator also owns local hardware locks; other software can still interfere
-with Bluetooth, so the phone must be reserved for the run.
+Trusted `main` builds restore the existing local debug signing identity from the
+encrypted repository secret `QA_ANDROID_DEBUG_KEYSTORE`. This permits an APK
+downloaded from CI to update the existing test app without uninstalling it or
+losing its folder grant. The key is never committed or uploaded as an artifact.
+Pull-request jobs do not receive it and use an ephemeral debug identity; their
+APKs are for CI testing rather than updating the installed phone app. This is
+test signing only, not a production release-signing setup.
+
+There is no self-hosted hardware job. After GitHub passes, download its
+`qualified-build-<run-id>-<attempt>` artifact and run the physical case locally
+against those same bytes:
+
+```bash
+.venv/bin/python brainflow_driver/qa.py case physical \
+  --run artifacts/qa-ci --phone PHONE_ADB_SERIAL --sensor MOVESENSE_SERIAL \
+  --allow-disruptive --output artifacts/qa-final-phone-001
+```
+
+Keep the phone reserved and sensor worn for that test. No GitHub job installs
+an APK on a phone, changes Bluetooth, serves `movesense.apk` or publishes a
+release. The coordinator uses local exclusive hardware locks; other software
+can still interfere with Bluetooth and must be disconnected.
 
 Run full upgrade QA after major or breaking changes and after each roadmap
 phase. Use focused cases for routine edits. Publication still requires the
@@ -216,4 +276,6 @@ References: [GitHub runner selection](https://docs.github.com/en/actions/how-tos
 [setup-python](https://github.com/actions/setup-python),
 [setup-java](https://github.com/actions/setup-java),
 [Android SDK setup](https://github.com/android-actions/setup-android),
+[Android emulator runner](https://github.com/ReactiveCircus/android-emulator-runner),
+[ARM translation on GitHub](https://github.com/ReactiveCircus/android-emulator-runner/issues/458),
 [artifact storage](https://github.com/actions/upload-artifact).

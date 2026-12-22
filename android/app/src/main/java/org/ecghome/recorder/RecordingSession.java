@@ -6,7 +6,6 @@ import android.bluetooth.*;
 import android.content.pm.PackageManager;
 import android.os.Process;
 import android.os.SystemClock;
-import brainflow.BoardShim;
 import brainflow.BrainFlowInputParams;
 import org.json.*;
 import java.io.*;
@@ -37,18 +36,19 @@ final class RecordingSession {
     private final ScheduledExecutorService deadlines=Executors.newSingleThreadScheduledExecutor();
     private final Object persistenceLock=new Object();
     private ScheduledFuture<?> deadline;
-    private BoardShim board;
+    private AcquisitionBoard board;
     private volatile JSONObject status;
     volatile boolean deviceConnected=false,hasRecorded=false;
     private volatile long recordingSince=0,endedAt=0;
     private String previousEvent="",previousIdentity="";
     private boolean started=false,everRecorded=false,ecgWriter=false,accWriter=false;
-    private BoardShim connectedBoard;
+    private AcquisitionBoard connectedBoard;
     private final JSONArray segments=new JSONArray(),attempts=new JSONArray();
     RecordingSession(Context context,String sensor,int ecgRate,int accRate,boolean diagnostics) {
         this.context=context;this.sensor=sensor;this.ecgRate=ecgRate;this.accRate=accRate;this.diagnostics=diagnostics;
     }
     static String bluetoothProblem(Context context) {
+        if(AcquisitionBoards.injected(context))return null;
         if(context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)!=PackageManager.PERMISSION_GRANTED ||
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)!=PackageManager.PERMISSION_GRANTED)
             return "Bluetooth permission required";
@@ -102,7 +102,7 @@ final class RecordingSession {
         },30,TimeUnit.SECONDS);
         stopping.set(true);
     }
-    void run(BoardShim connected) { connectedBoard=connected;run(); }
+    void run(AcquisitionBoard connected) { connectedBoard=connected;run(); }
     void run() {
         try {
             if(ecgRate<=0 || accRate<0 || sensor==null || sensor.isEmpty())throw new IllegalArgumentException("Select sensor and rates");
@@ -115,10 +115,11 @@ final class RecordingSession {
                 .put("boot_id",bootIdentity()).put("created_utc_ms",System.currentTimeMillis())
                 .put("created_monotonic_ns",System.nanoTime()).put("created_elapsed_realtime_ns",SystemClock.elapsedRealtimeNanos());
             metadata=new JSONObject().put("format","movesense-brainflow-1").put("sensor_family","movesense")
-                .put("provenance","PHYSICAL").put("session_id",UUID.randomUUID()).put("requested_sensor",sensor)
+                .put("provenance",AcquisitionBoards.injected(context)?"SIMULATED":"PHYSICAL").put("session_id",UUID.randomUUID()).put("requested_sensor",sensor)
                 .put("host",host).put("streams",streams).put("brainflow","5.24.0")
                 .put("driver_build",new JSONObject(asset("driver-build.json")))
-                .put("acquisition","native C++ GSP").put("device_timestamp_anchor","first sample")
+                .put("acquisition",AcquisitionBoards.injected(context)?"instrumentation replay through native checked board and file writer":"native C++ GSP")
+                .put("device_timestamp_anchor","first sample")
                 .put("batch_index","host assigned, not a sensor packet counter")
                 .put("timestamp_channel","host batch receipt UTC; original device anchor retained separately")
                 .put("periodic_fsync",false).put("local_timezone",java.util.TimeZone.getDefault().getID())
@@ -133,10 +134,10 @@ final class RecordingSession {
             params.other_info=new JSONObject().put("evidence_folder",evidence.getAbsolutePath())
                 .put("diagnostics_path",diagnostics?new File(folder,"debug.jsonl").getAbsolutePath():"")
                 .put("stall_seconds",10).toString();
-            org.simpleble.android.bridge.ScanCallback.setScanTarget(params.mac_address.isEmpty()?"Movesense "+params.serial_number:null,
+            if(!AcquisitionBoards.injected(context))org.simpleble.android.bridge.ScanCallback.setScanTarget(params.mac_address.isEmpty()?"Movesense "+params.serial_number:null,
                 params.mac_address.isEmpty()?null:params.mac_address);
             if(connectedBoard==null) {
-                board=new BoardShim(1003,params);board.prepare_session();
+                board=AcquisitionBoards.create(context,params);board.prepare_session();
                 board.config_board(new JSONObject().put("ecg_rate",ecgRate).put("acc_rate",accRate).toString());
             }else {
                 board=connectedBoard;
@@ -203,7 +204,7 @@ final class RecordingSession {
                 if(board!=null)try{
                     if(connectedBoard==null) {
                         if(board.is_prepared())board.release_session();
-                        org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
+                        if(!AcquisitionBoards.injected(context))org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
                     }else {
                         if(ecgWriter){board.delete_streamer(files.writer("ecg"),0);ecgWriter=false;}
                         if(accWriter){board.delete_streamer(files.writer("acc"),1);accWriter=false;}

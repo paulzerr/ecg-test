@@ -1,7 +1,6 @@
 package org.ecghome.recorder;
 
 import android.content.Context;
-import brainflow.BoardShim;
 import brainflow.BrainFlowInputParams;
 import org.json.JSONObject;
 import java.io.File;
@@ -20,7 +19,7 @@ final class DeviceConnection {
     volatile JSONObject status;
     private final Context context;
     private volatile RecordingSession requested;
-    private BoardShim board;
+    private AcquisitionBoard board;
     private File evidence;
     DeviceConnection(Context context,String sensor,int ecgRate,int accRate,boolean diagnostics) {
         this.context=context;this.sensor=sensor;this.ecgRate=ecgRate;this.accRate=accRate;this.diagnostics=diagnostics;
@@ -44,9 +43,9 @@ final class DeviceConnection {
             if(sensor.contains(":"))params.mac_address=sensor.toUpperCase(java.util.Locale.ROOT);
             else params.serial_number=sensor.replace("Movesense ","").trim();
             params.other_info=new JSONObject().put("evidence_folder",evidence.getAbsolutePath()).put("stall_seconds",10).toString();
-            org.simpleble.android.bridge.ScanCallback.setScanTarget(params.mac_address.isEmpty()?"Movesense "+params.serial_number:null,
+            if(!AcquisitionBoards.injected(context))org.simpleble.android.bridge.ScanCallback.setScanTarget(params.mac_address.isEmpty()?"Movesense "+params.serial_number:null,
                 params.mac_address.isEmpty()?null:params.mac_address);
-            board=new BoardShim(1003,params);board.prepare_session();
+            board=AcquisitionBoards.create(context,params);board.prepare_session();
             board.config_board(new JSONObject().put("ecg_rate",ecgRate).put("acc_rate",accRate).toString());
             if(stopping.get())return;
             board.config_board("connect");
@@ -83,7 +82,7 @@ final class DeviceConnection {
             }
             try{if(board!=null&&board.is_prepared())board.release_session();}
             catch(Exception|LinkageError failure){error=(error==null?"":error+"; ")+"Disconnect failed: "+failure;}
-            org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
+            if(!AcquisitionBoards.injected(context))org.simpleble.android.bridge.ScanCallback.setScanTarget(null,null);
             state=error==null?"disconnected":"failed";finished=true;TerminalLog.add(state+(error==null?"":"; "+error));
         }
     }
